@@ -1,0 +1,7 @@
+OPENWSGNATIVEGAIN_IID:
+  name: OpenWSG Native Gain
+  version: 17.2.0.1
+  guid: f9422f27-b528-497a-835c-3255c9def9c9
+  BUILD_ID: 1
+  install_sources:
+  - Plugins/OpenWSG Native Gain.bundle

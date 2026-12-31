@@ -1,0 +1,19 @@
+<?xml version='1.0' encoding='utf-8'?>
+<PresetXMLTree version="2">
+  <Preset Name="Default" GenericType="SFFL">
+    <PresetHeader>
+      <PluginName>OpenWSG Mini Filter</PluginName>
+      <PluginSubComp>SFLM</PluginSubComp>
+      <PluginVersion>17.2.0.1</PluginVersion>
+      <ActiveSetup>SETUP_A</ActiveSetup>
+      <LoadMenuCategory>Factory</LoadMenuCategory>
+      <ReadOnly>true</ReadOnly>
+    </PresetHeader>
+    <PresetData Setup="SETUP_A">
+      <Parameters Type="RealWorld">1000 0.707 0 0 0</Parameters>
+    </PresetData>
+    <PresetData Setup="SETUP_B">
+      <Parameters Type="RealWorld">1000 0.707 0 0 0</Parameters>
+    </PresetData>
+  </Preset>
+</PresetXMLTree>

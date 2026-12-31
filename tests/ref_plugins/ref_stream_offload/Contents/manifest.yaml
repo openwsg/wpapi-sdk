@@ -1,0 +1,7 @@
+STREAMOFFLOAD_IID:
+  name: StreamOffload
+  version: 17.2.0.1
+  guid: ac42fcc7-ddb2-46ea-91f9-524653300001
+  BUILD_ID: 1
+  install_sources:
+  - Plugins/StreamOffload.bundle

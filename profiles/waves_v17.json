@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "platform_id": "waves_v17",
+  "sgs_abi": "sg17",
+  "min_waves_version": "17.1.42",
+  "server_glibc_max": [2, 28],
+  "allowed_dt_needed": ["libc.so.6", "libm.so.6"],
+  "bundle_layout": {
+    "linux_dir": "Contents/Linux64",
+    "win_dir": "Contents/Win64",
+    "resources_dir": "Contents/Resources",
+    "nspi_res_type": "nsPI"
+  },
+  "resource_dirs": [
+    "ToolbarXML",
+    "PNG_2",
+    "Skin",
+    "AnimationXML",
+    "ScanFilter",
+    "Crsr",
+    "WindowIcon",
+    "MVS3",
+    "HTML"
+  ],
+  "shell_xml_schemas": {
+    "info_versions": ["103.0", "104.0", "105.0", "106.0"],
+    "gui_versions": ["109.0", "110.0", "111.0", "112.0"]
+  }
+}

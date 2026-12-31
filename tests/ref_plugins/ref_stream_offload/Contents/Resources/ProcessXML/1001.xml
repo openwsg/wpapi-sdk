@@ -1,0 +1,55 @@
+<?xml version='1.0' encoding='utf-8'?>
+<ComponentDefinitions>
+  <SubComponent>
+    <SubComponentType Name="StreamOffload">'RFM0'</SubComponentType>
+    <ProcessCodeMatch>
+      <thng>'raPI'</thng>
+      <ProcessCodeDescriptionID>bus_RFM0</ProcessCodeDescriptionID>
+      <ProcessCodeDescriptionID final="yes">code_RFM0</ProcessCodeDescriptionID>
+    </ProcessCodeMatch>
+    <ProcessCodeMatch>
+      <thng>'nsPI'</thng>
+      <ProcessCodeDescriptionID>bus_RFM0</ProcessCodeDescriptionID>
+      <ProcessCodeDescriptionID final="yes">code_RFM0</ProcessCodeDescriptionID>
+    </ProcessCodeMatch>
+  </SubComponent>
+  <ProcessCodeDescription ID="bus_RFM0">
+    <NumInputs>1</NumInputs>
+    <NumOutputs>1</NumOutputs>
+    <NumSideChainInputs>0</NumSideChainInputs>
+  </ProcessCodeDescription>
+  <ProcessCodeDescription ID="code_RFM0">
+    <ProcessFunctionName>RunRFS0</ProcessFunctionName>
+    <MaxSampleRate>96000</MaxSampleRate>
+    <MIDIInput>false</MIDIInput>
+    <resID>1001</resID>
+    <Coefs>5</Coefs>
+    <States>2338</States>
+  </ProcessCodeDescription>
+  <SubComponent>
+    <SubComponentType Name="StreamOffload">'RFS1'</SubComponentType>
+    <ProcessCodeMatch>
+      <thng>'raPI'</thng>
+      <ProcessCodeDescriptionID>bus_RFS1</ProcessCodeDescriptionID>
+      <ProcessCodeDescriptionID final="yes">code_RFS1</ProcessCodeDescriptionID>
+    </ProcessCodeMatch>
+    <ProcessCodeMatch>
+      <thng>'nsPI'</thng>
+      <ProcessCodeDescriptionID>bus_RFS1</ProcessCodeDescriptionID>
+      <ProcessCodeDescriptionID final="yes">code_RFS1</ProcessCodeDescriptionID>
+    </ProcessCodeMatch>
+  </SubComponent>
+  <ProcessCodeDescription ID="bus_RFS1">
+    <NumInputs>2</NumInputs>
+    <NumOutputs>2</NumOutputs>
+    <NumSideChainInputs>0</NumSideChainInputs>
+  </ProcessCodeDescription>
+  <ProcessCodeDescription ID="code_RFS1">
+    <ProcessFunctionName>RunRFS0</ProcessFunctionName>
+    <MaxSampleRate>96000</MaxSampleRate>
+    <MIDIInput>false</MIDIInput>
+    <resID>1001</resID>
+    <Coefs>5</Coefs>
+    <States>2338</States>
+  </ProcessCodeDescription>
+</ComponentDefinitions>

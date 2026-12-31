@@ -1,0 +1,10 @@
+<?xml version='1.0' encoding='utf-8'?>
+<cALGORITHMs>
+  <cALGORITHM>
+    <AlgType>'SNGN'</AlgType>
+    <AlgName>OpenWSG Native Gain</AlgName>
+  </cALGORITHM>
+  <cALGORITHM SubComp="Nx1A,B2xR">
+    <Relation ID="1" />
+  </cALGORITHM>
+</cALGORITHMs>

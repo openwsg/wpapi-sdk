@@ -1,0 +1,111 @@
+<?xml version='1.0' encoding='utf-8'?>
+<PageTables vers="0.0.0.78">
+  <PageTableLayouts>
+    <Plugin manID="SFlx" prodID="SFFL" plugID="SFLM">
+      <Desc>OpenWSG Mini Filter Mono</Desc>
+      <Layout>Filter</Layout>
+    </Plugin>
+    <Plugin manID="SFlx" prodID="SFFL" plugID="SFLS">
+      <Desc>OpenWSG Mini Filter Stereo</Desc>
+      <Layout>Filter</Layout>
+    </Plugin>
+    <PTLayout name="Filter">
+      <PageTable type="Av18" pgsz="24">
+        <Page num="1">
+          <Cell row="1" col="1" knobID="Freq" inOutButtonID="" selectButtonID="" />
+          <Cell row="1" col="2" knobID="Q" inOutButtonID="" selectButtonID="" />
+          <Cell row="1" col="3" knobID="" inOutButtonID="Mode" selectButtonID="" />
+          <Cell row="1" col="4" knobID="Drive" inOutButtonID="" selectButtonID="" />
+          <Cell row="1" col="5" knobID="Output" inOutButtonID="" selectButtonID="" />
+          <Cell row="1" col="6" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="1" col="7" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="1" col="8" knobID="" inOutButtonID="" selectButtonID="" />
+        </Page>
+      </PageTable>
+      <PageTable type="Av81" pgsz="24">
+        <Page num="1">
+          <Cell row="1" col="1" knobID="Freq" inOutButtonID="" selectButtonID="" />
+          <Cell row="2" col="1" knobID="Q" inOutButtonID="" selectButtonID="" />
+          <Cell row="3" col="1" knobID="" inOutButtonID="Mode" selectButtonID="" />
+          <Cell row="4" col="1" knobID="Drive" inOutButtonID="" selectButtonID="" />
+          <Cell row="5" col="1" knobID="Output" inOutButtonID="" selectButtonID="" />
+          <Cell row="6" col="1" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="7" col="1" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="8" col="1" knobID="" inOutButtonID="" selectButtonID="" />
+        </Page>
+      </PageTable>
+      <PageTable type="Av46" pgsz="72">
+        <Page num="1">
+          <Cell row="1" col="1" knobID="Freq" inOutButtonID="" selectButtonID="" />
+          <Cell row="1" col="2" knobID="Q" inOutButtonID="" selectButtonID="" />
+          <Cell row="1" col="3" knobID="" inOutButtonID="Mode" selectButtonID="" />
+          <Cell row="1" col="4" knobID="Drive" inOutButtonID="" selectButtonID="" />
+          <Cell row="1" col="5" knobID="Output" inOutButtonID="" selectButtonID="" />
+          <Cell row="1" col="6" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="2" col="1" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="2" col="2" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="2" col="3" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="2" col="4" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="2" col="5" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="2" col="6" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="3" col="1" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="3" col="2" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="3" col="3" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="3" col="4" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="3" col="5" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="3" col="6" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="4" col="1" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="4" col="2" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="4" col="3" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="4" col="4" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="4" col="5" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="4" col="6" knobID="" inOutButtonID="" selectButtonID="" />
+        </Page>
+      </PageTable>
+      <PageTable type="Av48" pgsz="96">
+        <Page num="1">
+          <Cell row="1" col="1" knobID="Freq" inOutButtonID="" selectButtonID="" />
+          <Cell row="1" col="2" knobID="Q" inOutButtonID="" selectButtonID="" />
+          <Cell row="1" col="3" knobID="" inOutButtonID="Mode" selectButtonID="" />
+          <Cell row="1" col="4" knobID="Drive" inOutButtonID="" selectButtonID="" />
+          <Cell row="1" col="5" knobID="Output" inOutButtonID="" selectButtonID="" />
+          <Cell row="1" col="6" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="1" col="7" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="1" col="8" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="2" col="1" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="2" col="2" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="2" col="3" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="2" col="4" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="2" col="5" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="2" col="6" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="2" col="7" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="2" col="8" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="3" col="1" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="3" col="2" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="3" col="3" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="3" col="4" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="3" col="5" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="3" col="6" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="3" col="7" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="3" col="8" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="4" col="1" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="4" col="2" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="4" col="3" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="4" col="4" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="4" col="5" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="4" col="6" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="4" col="7" knobID="" inOutButtonID="" selectButtonID="" />
+          <Cell row="4" col="8" knobID="" inOutButtonID="" selectButtonID="" />
+        </Page>
+      </PageTable>
+    </PTLayout>
+  </PageTableLayouts>
+  <ControlNamesVariations>
+    <Ctrl ID="Freq">
+      <name typ="PgTL" sz="4">Freq</name>
+    </Ctrl>
+    <Ctrl ID="Output">
+      <name typ="PgTL" sz="3">Out</name>
+    </Ctrl>
+  </ControlNamesVariations>
+</PageTables>

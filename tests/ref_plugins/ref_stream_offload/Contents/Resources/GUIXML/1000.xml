@@ -1,0 +1,21 @@
+<?xml version='1.0' encoding='utf-8'?>
+<GUITree version="4">
+  <ViewRect_List>
+    <Rect w="480" h="102" />
+  </ViewRect_List>
+  <Control_List>
+    <cCONTROLLER Name="Gain" SubComp="RFM0,RFS1">
+      <Class Type="Slider" />
+      <Direction>horizontal</Direction>
+      <ControlRect l="20" t="40" w="440" h="40" />
+      <Flags>
+        <Automatable />
+      </Flags>
+      <ParameterList>
+        <Param Name="PARAM_GAIN_DB" UpdateGraphics="true">
+          <RegisterType>MouseDown</RegisterType>
+        </Param>
+      </ParameterList>
+    </cCONTROLLER>
+  </Control_List>
+</GUITree>

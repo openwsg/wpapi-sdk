@@ -1,0 +1,20 @@
+# Normalize text files to LF across Windows and Linux checkouts
+* text=auto eol=lf
+
+# Windows batch scripts require CRLF
+*.bat text eol=crlf
+
+# Binary files
+*.bin binary
+*.f32 binary
+*.png binary
+*.webp binary
+*.ico binary
+*.cur binary
+*.zip binary
+*.dll binary
+*.so binary
+*.exe binary
+*.o binary
+*.a binary
+*.lib binary

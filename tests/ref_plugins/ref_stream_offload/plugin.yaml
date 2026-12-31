@@ -1,0 +1,22 @@
+schema: 1
+plugin_id: RFS0
+repository: openwsg/wpapi-sdk
+bundle_name: StreamOffload.bundle
+release_zip: StreamOffload-release.zip
+compute:
+  topology: waveform_stream
+  backends: [acceld_isolated_cpu]
+  fault_policy: bypass_dry
+  delay_samples: 512
+  hop_frames: 192
+  lookahead_frames: 16
+  xfade_margin_frames: 64
+dsp:
+  mode: direct
+  xlav: true
+  min_sample_rate: 44100
+  cxx_standard: 17
+  entry: src/process.c
+  sources: []
+  include_dirs: [., src]
+  defines: {_POSIX_C_SOURCE: 200809L}

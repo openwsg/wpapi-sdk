@@ -1,0 +1,7 @@
+OPENWSGMINIFILTER_IID:
+  name: OpenWSG Mini Filter
+  version: 17.2.0.1
+  guid: 805b3b0d-6f40-4300-a84c-293ae5b6ead4
+  BUILD_ID: 1
+  install_sources:
+  - Plugins/OpenWSG Mini Filter.bundle

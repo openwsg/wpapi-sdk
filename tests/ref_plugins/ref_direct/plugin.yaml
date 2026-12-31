@@ -1,0 +1,14 @@
+schema: 1
+plugin_id: SNGN
+repository: openwsg/wpapi-sdk
+bundle_name: OpenWSG Native Gain.bundle
+release_zip: OpenWSG-Native-Gain-release.zip
+dsp:
+  mode: direct
+  xlav: true
+  min_sample_rate: 44100
+  cxx_standard: 17
+  entry: src/process.c
+  sources: []
+  include_dirs: [., src]
+  defines: {}

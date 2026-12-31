@@ -1,0 +1,10 @@
+<?xml version='1.0' encoding='utf-8'?>
+<cALGORITHMs>
+  <cALGORITHM>
+    <AlgType>'RFS0'</AlgType>
+    <AlgName>StreamOffload</AlgName>
+  </cALGORITHM>
+  <cALGORITHM SubComp="RFM0,RFS1">
+    <Relation ID="1" />
+  </cALGORITHM>
+</cALGORITHMs>

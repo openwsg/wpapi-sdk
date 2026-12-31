@@ -1,0 +1,20 @@
+<?xml version='1.0' encoding='utf-8'?>
+<PluginInfoDefault>
+  <LicenseGUID>ac42fcc7-ddb2-46ea-91f9-524653300001</LicenseGUID>
+  <Versions>
+    <APIVersion>103.0</APIVersion>
+    <InternalVersion>109.0</InternalVersion>
+    <PluginExternalVersion>17.2.0.1</PluginExternalVersion>
+    <WavesLibExternalVersion>17.1.42.50</WavesLibExternalVersion>
+  </Versions>
+  <DynamicPluginLibName OS="Win" arch="64">WavesLib1_17.1.42.framework/Versions/A/WavesLib1_17.1.42.dll</DynamicPluginLibName>
+  <DynamicPluginLibRelativeLevel>1</DynamicPluginLibRelativeLevel>
+  <CompanyInfo>
+    <VendorName>OpenWSG</VendorName>
+    <string ID="0">OpenWSG</string>
+    <string ID="1">StreamOffload</string>
+    <string ID="2">Independent SDK development build</string>
+    <string ID="3">StreamOffload development build.</string>
+  </CompanyInfo>
+  <SymbolsName OS="Win">StreamOffload</SymbolsName>
+</PluginInfoDefault>

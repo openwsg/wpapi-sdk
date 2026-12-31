@@ -1,0 +1,16 @@
+schema: 1
+plugin_id: SFFL
+repository: openwsg/wpapi-sdk
+bundle_name: OpenWSG Mini Filter.bundle
+release_zip: OpenWSG-Mini-Filter-release.zip
+compute:
+  topology: sample_block
+  backends: [host_cpu_direct]
+  fault_policy: bypass_dry
+  delay_samples: 0
+dsp:
+  mode: block
+  xlav: true
+  min_sample_rate: 44100
+  cxx_standard: 17
+  include_dirs: [src]

@@ -1,0 +1,10 @@
+<?xml version='1.0' encoding='utf-8'?>
+<cALGORITHMs>
+  <cALGORITHM>
+    <AlgType>'SFFL'</AlgType>
+    <AlgName>OpenWSG Mini Filter</AlgName>
+  </cALGORITHM>
+  <cALGORITHM SubComp="SFLM,SFLS">
+    <Relation ID="1" />
+  </cALGORITHM>
+</cALGORITHMs>

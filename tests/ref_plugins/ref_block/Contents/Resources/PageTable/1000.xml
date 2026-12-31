@@ -1,0 +1,12 @@
+<?xml version='1.0' encoding='utf-8'?>
+<PageTableList version="2.0">
+  <PageTable SECTION="Filter" PLUGIN_SUBTYPE="SFLM,SFLS">
+    <Page GROUP="Filter">
+      <Mapping CONTROL="Freq" PLUGIN_CONTROL="Freq" />
+      <Mapping CONTROL="Q" PLUGIN_CONTROL="Q" />
+      <Mapping CONTROL="Mode" PLUGIN_CONTROL="Mode" />
+      <Mapping CONTROL="Drive" PLUGIN_CONTROL="Drive" />
+      <Mapping CONTROL="Output" PLUGIN_CONTROL="Output" />
+    </Page>
+  </PageTable>
+</PageTableList>

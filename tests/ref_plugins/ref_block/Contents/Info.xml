@@ -1,0 +1,20 @@
+<?xml version='1.0' encoding='utf-8'?>
+<PluginInfoDefault>
+  <LicenseGUID>805b3b0d-6f40-4300-a84c-293ae5b6ead4</LicenseGUID>
+  <Versions>
+    <APIVersion>103.0</APIVersion>
+    <InternalVersion>109.0</InternalVersion>
+    <PluginExternalVersion>17.2.0.1</PluginExternalVersion>
+    <WavesLibExternalVersion>17.1.42.50</WavesLibExternalVersion>
+  </Versions>
+  <DynamicPluginLibName OS="Win" arch="64">WavesLib1_17.1.42.framework/Versions/A/WavesLib1_17.1.42.dll</DynamicPluginLibName>
+  <DynamicPluginLibRelativeLevel>1</DynamicPluginLibRelativeLevel>
+  <CompanyInfo>
+    <VendorName>OpenWSG</VendorName>
+    <string ID="0">OpenWSG</string>
+    <string ID="1">OpenWSG Mini Filter</string>
+    <string ID="2">Independent SDK development build</string>
+    <string ID="3">OpenWSG Mini Filter development build.</string>
+  </CompanyInfo>
+  <SymbolsName OS="Win">OpenWSGMiniFilter</SymbolsName>
+</PluginInfoDefault>

@@ -1,0 +1,86 @@
+<?xml version='1.0' encoding='utf-8'?>
+<GUITree version="4">
+  <ViewRect_List>
+    <Rect w="480" h="540" />
+  </ViewRect_List>
+  <Control_List>
+    <cCONTROLLER Name="Freq" SubComp="SFLM,SFLS">
+      <Class Type="Slider" />
+      <Direction>horizontal</Direction>
+      <ControlRect l="20" t="40" w="440" h="40" />
+      <Flags>
+        <Automatable />
+      </Flags>
+      <ParameterList>
+        <Param Name="PARAM_FREQ" UpdateGraphics="true">
+          <RegisterType>MouseDown</RegisterType>
+        </Param>
+      </ParameterList>
+    </cCONTROLLER>
+    <cCONTROLLER Name="Q" SubComp="SFLM,SFLS">
+      <Class Type="Slider" />
+      <Direction>horizontal</Direction>
+      <ControlRect l="20" t="86" w="440" h="40" />
+      <Flags>
+        <Automatable />
+      </Flags>
+      <ParameterList>
+        <Param Name="PARAM_Q" UpdateGraphics="true">
+          <RegisterType>MouseDown</RegisterType>
+        </Param>
+      </ParameterList>
+    </cCONTROLLER>
+    <cCONTROLLER Name="Mode" SubComp="SFLM,SFLS">
+      <Class Type="Toggle" />
+      <Direction>toggle</Direction>
+      <ControlRect l="20" t="132" w="160" h="40" />
+      <Flags>
+        <Automatable />
+      </Flags>
+      <ParameterList>
+        <Param Name="PARAM_MODE" UpdateGraphics="true">
+          <RegisterType>MouseUp</RegisterType>
+        </Param>
+      </ParameterList>
+    </cCONTROLLER>
+    <cCONTROLLER Name="Drive" SubComp="SFLM,SFLS">
+      <Class Type="RotationKnob" />
+      <Direction>vertical</Direction>
+      <ControlRect l="20" t="178" w="120" h="44" />
+      <Flags>
+        <Automatable />
+      </Flags>
+      <ParameterList>
+        <Param Name="PARAM_DRIVE" UpdateGraphics="true">
+          <RegisterType>MouseVertical</RegisterType>
+        </Param>
+      </ParameterList>
+    </cCONTROLLER>
+    <cCONTROLLER Name="Output" SubComp="SFLM,SFLS">
+      <Class Type="Slider" />
+      <Direction>horizontal</Direction>
+      <ControlRect l="20" t="228" w="440" h="40" />
+      <Flags>
+        <Automatable />
+      </Flags>
+      <ParameterList>
+        <Param Name="PARAM_OUT" UpdateGraphics="true">
+          <RegisterType>MouseDown</RegisterType>
+        </Param>
+      </ParameterList>
+    </cCONTROLLER>
+    <cCONTROLLER Name="Filter XY" SubComp="SFLM,SFLS">
+      <Class Type="Marker" />
+      <Direction>omni</Direction>
+      <ControlRect l="40" t="284" w="400" h="220" />
+      <ParameterList>
+        <Param Name="PARAM_FREQ" UpdateGraphics="true">
+          <RegisterType>MouseHorizontal</RegisterType>
+        </Param>
+        <Param Name="PARAM_Q" UpdateGraphics="true">
+          <RegisterType>MouseVertical</RegisterType>
+        </Param>
+      </ParameterList>
+    </cCONTROLLER>
+  </Control_List>
+</GUITree>

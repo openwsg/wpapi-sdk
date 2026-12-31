@@ -1,0 +1,55 @@
+<?xml version='1.0' encoding='utf-8'?>
+<ComponentDefinitions>
+  <SubComponent>
+    <SubComponentType Name="OpenWSG Mini Filter">'SFLM'</SubComponentType>
+    <ProcessCodeMatch>
+      <thng>'raPI'</thng>
+      <ProcessCodeDescriptionID>bus_SFLM</ProcessCodeDescriptionID>
+      <ProcessCodeDescriptionID final="yes">code_SFLM</ProcessCodeDescriptionID>
+    </ProcessCodeMatch>
+    <ProcessCodeMatch>
+      <thng>'nsPI'</thng>
+      <ProcessCodeDescriptionID>bus_SFLM</ProcessCodeDescriptionID>
+      <ProcessCodeDescriptionID final="yes">code_SFLM</ProcessCodeDescriptionID>
+    </ProcessCodeMatch>
+  </SubComponent>
+  <ProcessCodeDescription ID="bus_SFLM">
+    <NumInputs>1</NumInputs>
+    <NumOutputs>1</NumOutputs>
+    <NumSideChainInputs>0</NumSideChainInputs>
+  </ProcessCodeDescription>
+  <ProcessCodeDescription ID="code_SFLM">
+    <ProcessFunctionName>RunSFFL1</ProcessFunctionName>
+    <MaxSampleRate>96000</MaxSampleRate>
+    <MIDIInput>false</MIDIInput>
+    <resID>1001</resID>
+    <Coefs>20</Coefs>
+    <States>5</States>
+  </ProcessCodeDescription>
+  <SubComponent>
+    <SubComponentType Name="OpenWSG Mini Filter">'SFLS'</SubComponentType>
+    <ProcessCodeMatch>
+      <thng>'raPI'</thng>
+      <ProcessCodeDescriptionID>bus_SFLS</ProcessCodeDescriptionID>
+      <ProcessCodeDescriptionID final="yes">code_SFLS</ProcessCodeDescriptionID>
+    </ProcessCodeMatch>
+    <ProcessCodeMatch>
+      <thng>'nsPI'</thng>
+      <ProcessCodeDescriptionID>bus_SFLS</ProcessCodeDescriptionID>
+      <ProcessCodeDescriptionID final="yes">code_SFLS</ProcessCodeDescriptionID>
+    </ProcessCodeMatch>
+  </SubComponent>
+  <ProcessCodeDescription ID="bus_SFLS">
+    <NumInputs>2</NumInputs>
+    <NumOutputs>2</NumOutputs>
+    <NumSideChainInputs>0</NumSideChainInputs>
+  </ProcessCodeDescription>
+  <ProcessCodeDescription ID="code_SFLS">
+    <ProcessFunctionName>RunSFFL2</ProcessFunctionName>
+    <MaxSampleRate>96000</MaxSampleRate>
+    <MIDIInput>false</MIDIInput>
+    <resID>1001</resID>
+    <Coefs>20</Coefs>
+    <States>5</States>
+  </ProcessCodeDescription>
+</ComponentDefinitions>

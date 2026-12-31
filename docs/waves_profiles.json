@@ -1,0 +1,67 @@
+{
+  "17.1.42": {
+    "dll_name": "WavesLib1_17.1.42.dll",
+    "cpp_ns_tag": "wvWavesV17_1_42",
+    "gs_ns_tag": "wvGS",
+    "info_schema": "103.0",
+    "gui_schema": "109.0",
+    "full_build_ver": "17.1.42.50",
+    "other_builds": [
+      "17.1.42.51",
+      "17.1.42.52",
+      "17.1.42.53"
+    ],
+    "export_profile": "ordinary_wp",
+    "min_major_minor": "17.1",
+    "return_memobj": true,
+    "sha256": "55e5218f7ad6a0049a965b6449470a3da40b71332bf89c0f4432ea86b70464bf"
+  },
+  "17.2.149": {
+    "dll_name": "WavesLib1_17.2.149.dll",
+    "cpp_ns_tag": "wvWavesV17_2_149",
+    "gs_ns_tag": "wvWavesV17_2_149_GS",
+    "info_schema": "104.0",
+    "gui_schema": "110.0",
+    "full_build_ver": "17.2.149.172",
+    "export_profile": "ordinary_wp",
+    "min_major_minor": "17.2",
+    "return_memobj": true,
+    "sha256": "2d97197786b0bb27b810f85a14785c67c42c50ae2d39503f1306a66bb7379bd8"
+  },
+  "17.3.38": {
+    "dll_name": "WavesLib1_17.3.38.dll",
+    "cpp_ns_tag": "wvWavesV17_3_38",
+    "gs_ns_tag": "wvGS",
+    "info_schema": "105.0",
+    "gui_schema": "111.0",
+    "full_build_ver": "17.3.38.123",
+    "export_profile": "ordinary_wp",
+    "min_major_minor": "17.3",
+    "return_memobj": false,
+    "sha256": "a754783a56748e98420f87148a5592228327f5002bc8a6de529e85be21b76f76"
+  },
+  "17.3.50": {
+    "dll_name": "WavesLib1_17.3.50.dll",
+    "cpp_ns_tag": "wvWavesV17_3_50",
+    "gs_ns_tag": "wvGS",
+    "info_schema": "105.0",
+    "gui_schema": "111.0",
+    "full_build_ver": "17.3.50.135",
+    "export_profile": "ordinary_wp",
+    "min_major_minor": "17.3",
+    "return_memobj": true,
+    "sha256": "a6d43215c1b3943f1a326a292658f46f268360afea0dca7307e9d2849a19d4ca"
+  },
+  "17.4.67": {
+    "dll_name": "WavesLib1_17.4.67.dll",
+    "cpp_ns_tag": "wvWavesV17_4_67",
+    "gs_ns_tag": "wvWavesV17_4_67_GS",
+    "info_schema": "106.0",
+    "gui_schema": "112.0",
+    "full_build_ver": "17.4.67.154",
+    "export_profile": "ordinary_wp",
+    "min_major_minor": "17.4",
+    "return_memobj": false,
+    "sha256": "6ff925e726d2ff23653635d9a14aa9f746e8e1efd7baef8b855bbc2c6305e62f"
+  }
+}

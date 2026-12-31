@@ -1,0 +1,35 @@
+name: OpenWSG Pure Server WPAPI SDK CI
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-pure-server-sdk:
+    name: Linux Native DSP + MinGW Win64 Shell Single-Host Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Linux GCC, MinGW-w64 Win64 cross-compiler & PyYAML
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc g++ binutils gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 python3-yaml
+
+      - name: Run SDK hygiene, C11/C++20 RT suites, single-host cross-builds & negative counterexamples (-O -B)
+        run: |
+          gcc --version | head -n 1
+          x86_64-w64-mingw32-g++ --version | head -n 1
+          python3 -O -B -m wsg_sdk hygiene --repo . --tracked-only
+          python3 -O -B -m unittest discover -s tests -v

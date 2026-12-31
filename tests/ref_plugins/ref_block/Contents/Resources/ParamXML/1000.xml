@@ -1,0 +1,68 @@
+<?xml version='1.0' encoding='utf-8'?>
+<Parameter_List version="1">
+  <Parameter Name="PARAM_FREQ">
+    <Label>Freq</Label>
+    <Units>Hz</Units>
+    <Scale>
+      <Minimum>20</Minimum>
+      <Maximum>20000</Maximum>
+      <Resolution>1</Resolution>
+      <ScaleType>logarithmic</ScaleType>
+    </Scale>
+    <InitialValue Type="RealWorld">1000</InitialValue>
+    <DisplayFunction>DisplayFloat0</DisplayFunction>
+  </Parameter>
+  <Parameter Name="PARAM_Q">
+    <Label>Q</Label>
+    <Units />
+    <Scale>
+      <Minimum>0.5</Minimum>
+      <Maximum>12</Maximum>
+      <Resolution>0.001</Resolution>
+      <ScaleType>logarithmic</ScaleType>
+    </Scale>
+    <InitialValue Type="RealWorld">0.707</InitialValue>
+    <DisplayFunction>DisplayFloat2</DisplayFunction>
+  </Parameter>
+  <Parameter Name="PARAM_MODE">
+    <Label>Mode</Label>
+    <Units />
+    <Scale>
+      <Minimum>0</Minimum>
+      <Maximum>2</Maximum>
+      <Resolution>3</Resolution>
+      <ScaleType>toggle</ScaleType>
+    </Scale>
+    <InitialValue Type="RealWorld">0</InitialValue>
+    <DisplayFunction>DisplayRealWorldString</DisplayFunction>
+    <DisplayStrings>
+      <RealWorld Value="0" String="LP" />
+      <RealWorld Value="1" String="HP" />
+      <RealWorld Value="2" String="BP" />
+    </DisplayStrings>
+  </Parameter>
+  <Parameter Name="PARAM_DRIVE">
+    <Label>Drive</Label>
+    <Units>dB</Units>
+    <Scale>
+      <Minimum>-12</Minimum>
+      <Maximum>12</Maximum>
+      <Resolution>0.1</Resolution>
+      <ScaleType>linear</ScaleType>
+    </Scale>
+    <InitialValue Type="RealWorld">0</InitialValue>
+    <DisplayFunction>DisplayFloat1</DisplayFunction>
+  </Parameter>
+  <Parameter Name="PARAM_OUT">
+    <Label>Output</Label>
+    <Units>dB</Units>
+    <Scale>
+      <Minimum>-24</Minimum>
+      <Maximum>24</Maximum>
+      <Resolution>0.1</Resolution>
+      <ScaleType>linear</ScaleType>
+    </Scale>
+    <InitialValue Type="RealWorld">0</InitialValue>
+    <DisplayFunction>DisplayFloat1</DisplayFunction>
+  </Parameter>
+</Parameter_List>

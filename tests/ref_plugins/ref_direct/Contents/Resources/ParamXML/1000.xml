@@ -1,0 +1,14 @@
+<?xml version='1.0' encoding='utf-8'?>
+<Parameter_List version="1">
+  <Parameter Name="PARAM_GAIN_DB">
+    <Label>Gain</Label>
+    <Units>dB</Units>
+    <Scale>
+      <Minimum>-60</Minimum>
+      <Maximum>12</Maximum>
+      <Resolution>0.1</Resolution>
+      <ScaleType>linear</ScaleType>
+    </Scale>
+    <InitialValue Type="RealWorld">0</InitialValue>
+  </Parameter>
+</Parameter_List>
