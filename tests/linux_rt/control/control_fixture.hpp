@@ -76,6 +76,7 @@ struct Host {
     void set(unsigned i,double x){CHECK(WP_SetPluginInfo_double(this,SF_PROXY_REAL,x,i)==SF_OK);}
     static int callback(int op,int64_t ref,void *request,void *other,void *result){
         auto &h=*reinterpret_cast<Host*>(ref);
+        if(op==36)return SF_OK; // WP17 presetModified notification (request is bank index)
         auto *p=static_cast<Wp17Buffer*>(request);
         auto **out=static_cast<Wp17Buffer**>(result);
         CHECK(p && p->reference==ref);

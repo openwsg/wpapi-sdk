@@ -359,6 +359,44 @@ void switchWhilePending() {
     sendFrame(host, 1);
     CHECK(WP_ReadMetersReceive(&host) == SF_OK && n.meters.peak[1] == .5f);
 }
+
+void offlinePanelEditsAndReconnect() {
+    Host host;
+    host.n.primaryView = &host;
+    // 1. Offline server: WP17_ALLOCATE fails (-1). UI edits must still commit locally
+    //    (matching factory Waves offline editing) and stay dirty for reconnect.
+    auto origAlloc = host.n.allocate;
+    host.n.allocate = [](int op, int64_t, void *, void *, void *) -> int {
+        return op == WP17_ALLOCATE ? -1 : SF_OK;
+    };
+    {
+        Control panel(&host);
+        sfwp::controls::Change batch[] = {{0, 3200}, {3, 2}};
+        CHECK(sfproxy::userEdits(panel, batch, 2, false) == SF_OK);
+        CHECK(host.n.coefsDirty && host.submits == 0 && host.releases == 0);
+        const auto local = host.save();
+        CHECK(local.values[0][0] == 3200 && local.values[0][3] == 2);
+        CHECK(host.slot.reportedDelay() == 1024);
+    }
+    // 2. Server errors during WP17_SUBMIT: packet must be released cleanly, edit commits
+    //    locally, and coefsDirty stays true until the server recovers.
+    host.n.allocate = origAlloc;
+    host.failSubmit = true;
+    {
+        Control panel(&host);
+        CHECK(sfproxy::userEdit(panel, 0, 4800) == SF_OK);
+        CHECK(host.n.coefsDirty && host.submits == 1 && host.releases == 1);
+        CHECK(host.save().values[0][0] == 4800);
+    }
+    // 3. Server reconnects: flushDirtyCoefs pushes the committed offline edits and clears dirty.
+    host.failSubmit = false;
+    {
+        Control idle(&host);
+        sfproxy::flushDirtyCoefs(idle);
+        CHECK(!host.n.coefsDirty && host.submits == 2 && host.releases == 2);
+        CHECK(host.delivered.values[0] == 4800 && host.delivered.values[3] == 2);
+    }
+}
 } // namespace
 
 int main() {
@@ -373,5 +411,6 @@ int main() {
     lockDuringSubmit(false);
     lockDuringSubmit(true);
     switchWhilePending();
+    offlinePanelEditsAndReconnect();
     std::puts("PASS: test_control_edge");
 }

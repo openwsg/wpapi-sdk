@@ -186,9 +186,26 @@ int snapshotPacket(Control &access, BufferDescription **out,
     ask.words = n.coefficientWords;
     ask.reference = n.reference;
     BufferDescription *packet = nullptr;
+    auto commitOffline = [&]() -> int {
+        if (generation != n.bindingGeneration || beforeAllocate != n.desiredCoefRev || !current(false)) {
+            return SF_STATE;
+        }
+        if (!panelAllowed()) {
+            if (result) *result = PanelCommit::resync;
+            return SF_STATE;
+        }
+        const int localRc = sfwpCommitControls(&slot.h, changes, count);
+        if (!localRc) {
+            slot.controlsChanged();
+            if (result) *result = PanelCommit::applied;
+        }
+        return localRc;
+    };
     int status = callback(WP17_ALLOCATE, &ask, &packet);
-    if (status) return status;
-    if (!packet) return SF_SIZE;
+    if (status || !packet) {
+        if (!out && count) return commitOffline();
+        return status ? status : SF_SIZE;
+    }
     const auto bytes = size_t(n.coefficientWords) * 4;
     if (!sfwp::host::valid(packet) || n.coefficientWords < 0 ||
         (bytes && !sfwp::host::validBytes(packet->data, bytes)) ||
@@ -236,23 +253,31 @@ int snapshotPacket(Control &access, BufferDescription **out,
         return SF_OK;
     }
     status = callback(WP17_SUBMIT, packet, nullptr);
-    if (!status && count) {
+    const bool delivered = (status == SF_OK);
+    if (count) {
         // Live Lock has its own revision: an unchanged target can now be locked.
         // Reject the whole batch and leave its revision dirty for a fresh snapshot.
+        // When the DSP server is offline/unreachable (WP17_SUBMIT failed), keep
+        // factory Waves behavior: commit locally and leave coefsDirty for reconnect.
         const bool unchanged = current(false);
         if (!panelAllowed()) {
             status = SF_STATE;
             if (result) *result = PanelCommit::resync;
         } else if (unchanged) {
             status = sfwpCommitControls(&slot.h, changes, count);
-            if (!status) slot.syncDelayTracking();
+            if (!status) {
+                if (delivered) slot.syncDelayTracking();
+                else slot.controlsChanged();
+            }
         } else if (!current(true)) {
             status = SF_STATE;
+        } else if (!delivered) {
+            status = SF_OK;
         }
         if (!status && result) *result = PanelCommit::applied;
     }
     const int released = callback(WP17_RELEASE, packet, nullptr);
-    if (!status && generation == n.bindingGeneration) n.deliveredCoefs(packetRev);
+    if (delivered && !status && generation == n.bindingGeneration) n.deliveredCoefs(packetRev);
     return status ? status : released;
 }
 
