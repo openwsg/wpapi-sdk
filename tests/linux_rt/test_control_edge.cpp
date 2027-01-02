@@ -397,6 +397,233 @@ void offlinePanelEditsAndReconnect() {
         CHECK(host.delivered.values[0] == 4800 && host.delivered.values[3] == 2);
     }
 }
+
+void offlineFlushBackoffAndRelocate() {
+    Host host;
+    int allocAttempts = 0;
+    host.n.allocate = [](int op, int64_t ref, void *, void *, void *) -> int {
+        auto &cnt = *reinterpret_cast<int *>(ref);
+        if (op == WP17_ALLOCATE) {
+            ++cnt;
+            return SF_STATE;
+        }
+        return SF_OK;
+    };
+    host.n.reference = reinterpret_cast<int64_t>(&allocAttempts);
+    host.set(0, 2500.);
+    CHECK(host.n.coefsDirty);
+    {
+        Control guard(&host);
+        // First background retry probes once and arms the 250ms offline backoff.
+        sfproxy::flushDirtyCoefs(guard);
+        CHECK(allocAttempts == 1 && host.n.coefsDirty && host.n.inCoefBackoff());
+        // 50 rapid idle/UI polls within 250ms must not hit WP17_ALLOCATE again.
+        for (int i = 0; i < 50; ++i) sfproxy::flushDirtyCoefs(guard);
+        CHECK(allocAttempts == 1);
+        // Advancing virtual clock by 250ms allows exactly one probe, then re-arms backoff.
+        sfbridge::coefBackoffClockBiasMs().fetch_add(250u, std::memory_order_relaxed);
+        sfproxy::flushDirtyCoefs(guard);
+        CHECK(allocAttempts == 2 && host.n.inCoefBackoff());
+    }
+    // Restore live server and relocate DSP offset: backoff clears immediately (0ms wait)
+    // and WP_UpdateAlgBuf at offset 0 followed by LocateDSP at offset 64 stays dirty until pushed to 64.
+    host.n.reference = reinterpret_cast<int64_t>(&host);
+    host.n.allocate = Host::callback;
+    Wp17Location loc{};
+    loc.coefficientOffset = 16;
+    loc.stateOffset = 0;
+    CHECK(WP_LocateDSP(&host, &loc, nullptr, nullptr) == SF_OK);
+    CHECK(!host.n.inCoefBackoff() && host.n.coefsDirty);
+    Wp17Buffer *pulled = nullptr;
+    CHECK(WP_UpdateAlgBuf(&host, &pulled) == SF_OK && pulled && pulled->offset == 16);
+    CHECK(!host.n.coefsDirty && host.n.deliveredCoefOffset == 16);
+    CHECK(Host::callback(WP17_RELEASE, host.n.reference, pulled, nullptr, nullptr) == SF_OK);
+    loc.coefficientOffset = 64;
+    CHECK(WP_LocateDSP(&host, &loc, nullptr, nullptr) == SF_OK);
+    CHECK(host.n.coefsDirty && host.n.offset == 64);
+    {
+        Control guard(&host);
+        sfproxy::flushDirtyCoefs(guard);
+        CHECK(!host.n.coefsDirty && host.n.deliveredCoefOffset == 64 && host.submits == 1);
+        CHECK(host.delivered.values[0] == 2500.f);
+    }
+    // Also verify non-telemetry recall pushes immediately at top level without waiting for idle.
+    host.n.telemetryDeclared = false;
+    auto snap = host.save();
+    snap.values[0][0] = 3600.;
+    host.recall(snap);
+    CHECK(!host.n.coefsDirty && host.submits == 2 && host.delivered.values[0] == 3600.f);
+}
+
+void blockEpochAndIndependentSpectrumAndRawTelemetry() {
+    // 1. Block-effect WSGT + WSGC must keep accepting DSP epoch==1 after A/B switches bump activeTelemetryEpoch >= 2.
+    {
+        Host host;
+        setupMeters(host);
+        {
+            Control guard(&host);
+            CHECK(sfproxy::switchSetup(guard, SFWP_SETUP_B) == SF_OK);
+            CHECK(sfproxy::switchSetup(guard, SFWP_SETUP_A) == SF_OK);
+        }
+        CHECK(host.n.activeTelemetryEpoch() >= 3u);
+        Wp17Buffer *head = nullptr;
+        CHECK(WP_ReadMetersSend(&host, &head) == SF_OK && head == host.segments);
+        const float peak[] = {0.5f, 0.75f};
+        wsg_telemetry_write(head->data, 1, 1u, WSG_TELEM_FLAG_PEAK, 2, peak, nullptr, 0, 0, 0, nullptr);
+        host.compute = {};
+        host.compute.magic = WSG_COMPUTE_MAGIC;
+        host.compute.version = 1;
+        host.compute.seq = host.compute.seq_commit = host.meter.seq;
+        host.compute.epoch = 1u;
+        host.compute.topology = 3;
+        host.compute.active_backend = 2;
+        CHECK(WP_ReadMetersReceive(&host) == SF_OK && !host.n.segmentsDesynced);
+        CHECK(host.n.remoteTelemetry.acceptedFrames == 1 && host.n.meters.peak[1] == 0.75f);
+    }
+    // 2. WSGT + WSG2 independent monotonic sequence numbers (96/192 kHz cross-block & slow FFT hop)
+    //    plus WP17_CHAIN unlink verification before WP17_RELEASE.
+    {
+        Host host;
+        alignas(4) unsigned char specStorage[256]{};
+        Wp17Buffer wrapperHead{};
+        bool sawLinkedOnRelease = false;
+        int wrapperReleases = 0;
+        struct CustomCtx {
+            Host *h;
+            unsigned char *specMem;
+            Wp17Buffer *wrapper;
+            bool *linkedErr;
+            int *wrapRel;
+        } ctx{&host, specStorage, &wrapperHead, &sawLinkedOnRelease, &wrapperReleases};
+        host.n.telemetrySegmentCount = 2;
+        host.n.telemetrySegments[0] = {WP17_MEM_STATES, 0, 0, 50};
+        host.n.telemetrySegments[1] = {WP17_MEM_STATES, 0, 50, 32};
+        host.n.stateWords = 90;
+        host.n.reference = reinterpret_cast<int64_t>(&ctx);
+        host.n.allocate = [](int op, int64_t ref, void *req, void *other, void *out) -> int {
+            auto &c = *reinterpret_cast<CustomCtx *>(ref);
+            auto &h = *c.h;
+            if (op == 36) return SF_OK;
+            auto *p = static_cast<Wp17Buffer *>(req);
+            auto **res = static_cast<Wp17Buffer **>(out);
+            if (op == WP17_ALLOCATE) {
+                if (p->memType == WP17_MEM_COEFS) {
+                    h.packet = *p; h.packet.data = &h.staging; *res = &h.packet;
+                    return SF_OK;
+                }
+                auto &seg = h.segments[h.liveMeters++];
+                seg = *p;
+                seg.data = (p->words == 50) ? static_cast<void *>(&h.meter) : static_cast<void *>(c.specMem);
+                *res = &seg;
+                return SF_OK;
+            }
+            if (op == WP17_CHAIN) {
+                auto *b = static_cast<Wp17Buffer *>(other);
+                p->next = b;
+                *c.wrapper = *p;
+                c.wrapper->next = p;
+                *res = c.wrapper;
+                return SF_OK;
+            }
+            if (op == WP17_SUBMIT) { ++h.submits; h.delivered = h.staging; return SF_OK; }
+            if (op == WP17_RELEASE) {
+                if (p->next != nullptr) *c.linkedErr = true;
+                if (p == c.wrapper) { ++(*c.wrapRel); return SF_OK; }
+                if (p == &h.packet) { ++h.releases; return SF_OK; }
+                --h.liveMeters;
+                return SF_OK;
+            }
+            return SF_INVALID;
+        };
+        Wp17Buffer *head = nullptr;
+        CHECK(WP_ReadMetersSend(&host, &head) == SF_OK && head == &wrapperHead && host.liveMeters == 2);
+        const float peak1[] = {0.2f, 0.4f};
+        const float rtaBins[4] = {-40.f, -30.f, -20.f, -10.f};
+        wsg_telemetry_write(&host.meter, 10, 1u, WSG_TELEM_FLAG_PEAK, 2, peak1, nullptr, 0, 0, 0, nullptr);
+        CHECK(wsg_spectrum_write(specStorage, sizeof(specStorage), 3, 1u, WSG_TELEM_FLAG_RTA,
+                                 WSG_SPECTRUM_FMT_F32, 2, peak1, nullptr, 0, 0.f,
+                                 4, rtaBins, 0, nullptr, 0, nullptr) > 0u);
+        CHECK(WP_ReadMetersReceive(&host) == SF_OK && !host.n.segmentsDesynced);
+        CHECK(host.n.remoteTelemetry.acceptedFrames == 1 && host.n.spectrumAcceptedFrames == 1);
+        // Next poll: WSGT advances to logical seq 11, while WSG2 stays at logical seq 3 (slow FFT hop).
+        CHECK(WP_ReadMetersSend(&host, &head) == SF_OK);
+        const float peak2[] = {0.6f, 0.8f};
+        wsg_telemetry_write(&host.meter, 11, 1u, WSG_TELEM_FLAG_PEAK, 2, peak2, nullptr, 0, 0, 0, nullptr);
+        CHECK(WP_ReadMetersReceive(&host) == SF_OK && !host.n.segmentsDesynced);
+        CHECK(host.n.remoteTelemetry.acceptedFrames == 2 && host.n.meters.peak[1] == 0.8f);
+        CHECK(host.n.spectrumAcceptedFrames == 1 && host.n.spectrumRta.size() == 4u);
+        // Relocate forces releaseStaleMeterBuffer: verify all next pointers were unlinked and wrapperHead released.
+        CHECK(WP_SetPluginInfo_int32_t(&host, code("sofs"), 4, 0) == SF_OK);
+        {
+            Control guard(&host);
+            sfproxy::releaseStaleMeterBuffer(guard);
+        }
+        CHECK(!sawLinkedOnRelease && wrapperReleases == 1 && host.liveMeters == 0);
+        host.n.reference = reinterpret_cast<int64_t>(&host);
+        host.n.allocate = Host::callback;
+    }
+    // 3. Single-segment 16-word custom raw telemetry reaches saveRaw without being hijacked by WSGC/WSGT.
+    {
+        Host host;
+        uint32_t customPayload[16]{};
+        for (uint32_t i = 0; i < 16; ++i) customPayload[i] = 0x1000u + i;
+        host.n.telemetrySegmentCount = 1;
+        host.n.telemetrySegments[0] = {WP17_MEM_STATES, 0, 0, 16};
+        host.n.allocate = [](int op, int64_t ref, void *req, void *other, void *out) -> int {
+            auto &h = *reinterpret_cast<Host *>(ref);
+            int rc = Host::callback(op, ref, req, other, out);
+            if (op == WP17_ALLOCATE && static_cast<Wp17Buffer *>(req)->memType == WP17_MEM_STATES) {
+                (*static_cast<Wp17Buffer **>(out))->data = h.segments[0].data;
+            }
+            return rc;
+        };
+        // Pre-bind custom payload through segments[0] after Send allocates it.
+        host.n.allocate = Host::callback;
+        Wp17Buffer *head = nullptr;
+        CHECK(WP_ReadMetersSend(&host, &head) == SF_OK && head == host.segments);
+        std::memcpy(&host.compute, customPayload, sizeof(customPayload));
+        CHECK(WP_ReadMetersReceive(&host) == SF_OK && !host.n.segmentsDesynced);
+        CHECK(host.n.rawTelemetryUpdates == 1u && host.n.rawTelemetry[0].size() == sizeof(customPayload));
+        CHECK(std::memcmp(host.n.rawTelemetry[0].data(), customPayload, sizeof(customPayload)) == 0);
+    }
+}
+
+void deleteBarrierRejectsReentry() {
+    Slot &s = *sfproxy::cellAt(1);
+    s.native = std::make_unique<sfbridge::Native>();
+    auto &n = *s.native;
+    void *key = &s;
+    s.key.store(key);
+    s.b.api = sfwpInternalTable(SFWP_VERSION, sizeof(SfApi));
+    s.b.outputs = 2;
+    s.gestures = std::make_unique<sfwp::automation::Gesture[]>(sfwp::N);
+    CHECK(s.api().WP_CreateInstance(&s.h) == SF_OK);
+    CHECK(sfwpBindTemplate(&s.h, code(sfwp::desc.mono), 2, 96000) == SF_OK);
+    CHECK(s.api().WP_InitInstanceData(&s.h) == SF_OK);
+    n.primaryView = key;
+    CHECK(s.api().WP_SetAutomationRefCons(&s.h, 0, 1, 2) == SF_OK);
+    bool releaseCallbackRan = false;
+    struct DelCtx { void *k; bool *ran; } dctx{key, &releaseCallbackRan};
+    n.reference = reinterpret_cast<int64_t>(&dctx);
+    n.allocate = [](int op, int64_t ref, void *, void *, void *) -> int {
+        auto &c = *reinterpret_cast<DelCtx *>(ref);
+        if (op == 18) { // notifyRelease unlocked inside WP_DeleteInstance -> endGestures
+            *c.ran = true;
+            Wp17Buffer *dst = nullptr;
+            CHECK(WP_SetPluginInfo_double(c.k, SF_PROXY_REAL, 500., 0) == SF_STATE);
+            CHECK(WP_ReadMetersSend(c.k, &dst) == SF_STATE);
+            CHECK(WP_DeleteInstance(c.k) == SF_STATE);
+        }
+        return SF_OK;
+    };
+    {
+        Control g(key);
+        sfproxy::notify(g, 0, sfproxy::Notice::begin);
+    }
+    CHECK(s.gestures[0].active());
+    CHECK(WP_DeleteInstance(key) == SF_OK);
+    CHECK(releaseCallbackRan && !s.key.load() && !s.native && !s.deleting);
+}
 } // namespace
 
 int main() {
@@ -412,5 +639,8 @@ int main() {
     lockDuringSubmit(true);
     switchWhilePending();
     offlinePanelEditsAndReconnect();
+    offlineFlushBackoffAndRelocate();
+    blockEpochAndIndependentSpectrumAndRawTelemetry();
+    deleteBarrierRejectsReentry();
     std::puts("PASS: test_control_edge");
 }

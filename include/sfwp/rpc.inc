@@ -12,8 +12,8 @@ struct WidCapabilityPolicy {
         ? "wid-enabled-experimental"
         : "wid-disabled-unverified-lv1-webview";
 };
-extern "C" int sfwpProxyControl(void*,const char*,double,uint64_t*);
-extern "C" int sfwpProxyScale(void*,const char*,bool,double*);
+extern "C" int sfwpProxyControl(void*,void*,const char*,double,uint64_t*);
+extern "C" int sfwpProxyScale(void*,void*,const char*,bool,double*);
 extern "C" int sfwpProxySetRefs(void*,void*,int,int64_t,int64_t);
 extern "C" int sfwpProxySetup(void*,void*,uint32_t);
 extern "C" int sfwpProxyMutate(void*,void*,int,int,double);
@@ -62,11 +62,11 @@ int rpc(SfCall &call,const std::string& op,const Json &args,Json &result,[[maybe
         return sfwpProxyUpdate(scope,&call);
     }
     if(op=="InitInstanceData" || op=="InitAlg" || op=="ResetAudioBuffers")
-        return sfwpProxyControl(h,op.c_str(),0,nullptr);
+        return sfwpProxyControl(scope,h,op.c_str(),0,nullptr);
     if(op=="SetProcessActive")
-        return sfwpProxyControl(h,op.c_str(),flag("active"),nullptr);
+        return sfwpProxyControl(scope,h,op.c_str(),flag("active"),nullptr);
     if(op=="ChangeSampleRate")
-        return sfwpProxyControl(h,op.c_str(),number("sample_rate"),nullptr);
+        return sfwpProxyControl(scope,h,op.c_str(),number("sample_rate"),nullptr);
     if(op=="GetUseWID"){result["use_wid"]=WidCapabilityPolicy::enabled;return SF_OK;}
 #if SF_RETURN_MEMOBJ && defined(SFWP_CONTROL_MAPPING)
     if(op=="GetControlMappingResource"){
@@ -77,13 +77,13 @@ int rpc(SfCall &call,const std::string& op,const Json &args,Json &result,[[maybe
     if(op=="SetActualScalingFactor" || op=="SetGuiScalingFactor" || op=="SetNeedToRedrawGUI"){
         if(args.contains("gui_name") && args.at("gui_name")!="" && args.at("gui_name")!="Primary")
             return SFWP_UNSUPPORTED;
-        if(op=="SetNeedToRedrawGUI")return sfwpProxyControl(h,op.c_str(),0,nullptr);
+        if(op=="SetNeedToRedrawGUI")return sfwpProxyControl(scope,h,op.c_str(),0,nullptr);
         bool primary=op=="SetGuiScalingFactor";
         auto &input=args.at(primary?"gui_scaling_factor":"actual_scaling_factor");
         if(!input.is_number())return SF_INVALID;
         double scale=input.get<double>();
-        if(primary)return sfwpProxyScale(h,"Primary:GUI_scaling_factor",true,&scale);
-        return sfwpProxyControl(h,op.c_str(),scale,nullptr);
+        if(primary)return sfwpProxyScale(scope,h,"Primary:GUI_scaling_factor",true,&scale);
+        return sfwpProxyControl(scope,h,op.c_str(),scale,nullptr);
     }
     if(op=="SetPluginValue_double" || op=="SetPluginValueEx_double"){
         auto key=args.at("key").get<std::string>();
@@ -103,7 +103,7 @@ int rpc(SfCall &call,const std::string& op,const Json &args,Json &result,[[maybe
             }else return SF_INVALID;
         }
         if(!std::isfinite(value))return SF_INVALID;
-        return sfwpProxyScale(h,key.c_str(),true,&value);
+        return sfwpProxyScale(scope,h,key.c_str(),true,&value);
     }
     auto normalized=[](int i,double value){
         return controls::state(desc.params[i],i,value);
@@ -174,7 +174,7 @@ int rpc(SfCall &call,const std::string& op,const Json &args,Json &result,[[maybe
         }
         if(op=="GetPluginValue_double"){
             double value=0;
-            int rc=sfwpProxyScale(h,key.c_str(),false,&value);
+            int rc=sfwpProxyScale(scope,h,key.c_str(),false,&value);
             if(rc==SFWP_UNSUPPORTED && i>=0)value=v->bank[v->selected][i];
             else if(rc)return rc;
             if(binary)return scalar(value);
@@ -240,13 +240,13 @@ int rpc(SfCall &call,const std::string& op,const Json &args,Json &result,[[maybe
     if(op=="GetChunkSize"){
         if(args.value("chunk_type","")=="XPst"){
             uint64_t size=0;
-            auto rc=sfwpProxyControl(h,op.c_str(),0,&size);
+            auto rc=sfwpProxyControl(scope,h,op.c_str(),0,&size);
             if(!rc)result["chunk_size"]=size;
             return rc;
         }
         if(args.value("is_specific_chunk",false)&&args.value("chunk_type","")!="SFW1")return SFWP_UNSUPPORTED;
         uint64_t size=0;
-        auto rc=sfwpProxyControl(h,"RawChunkSize",0,&size);
+        auto rc=sfwpProxyControl(scope,h,"RawChunkSize",0,&size);
         if(!rc)result["chunk_size"]=size;
         return rc;
     }

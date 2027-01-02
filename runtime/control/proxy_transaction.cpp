@@ -94,8 +94,7 @@ void recalled(Control &access, bool isSceneRecall) {
     s.native->invalidateTelemetryLifecycle(bumpEpoch);
     s.native->invalidateViews();
     s.releasePending = true;
-    if (isSceneRecall && bumpEpoch && s.prepared &&
-        (s.native->telemetryDeclared || s.native->remoteMetersActive()) &&
+    if (isSceneRecall && s.native->bindingGeneration > 0u && s.prepared &&
         s.native->allocate && !s.native->paused && access.isTopLevel()) {
         s.syncDelayTracking();
         (void)snapshotPacket(access, nullptr);
@@ -178,11 +177,12 @@ int snapshotPacket(Control &access, BufferDescription **out,
         access.lock.lock();
         return rc;
     };
+    const int32_t targetOffset = n.offset;
     BufferDescription ask{};
     ask.memType = WP17_MEM_COEFS;
     ask.access = WP17_RW_WRITE;
     ask.extIndex = 1;
-    ask.offset = n.offset;
+    ask.offset = targetOffset;
     ask.words = n.coefficientWords;
     ask.reference = n.reference;
     BufferDescription *packet = nullptr;
@@ -194,8 +194,15 @@ int snapshotPacket(Control &access, BufferDescription **out,
             if (result) *result = PanelCommit::resync;
             return SF_STATE;
         }
+#ifdef SFWP_DIRECT
+        WsgDelayPlan nextDelay{};
+        if (!n.planDelay(n.delayConfig.rate, nextDelay)) return SF_FORMAT;
+#endif
         const int localRc = sfwpCommitControls(&slot.h, changes, count);
         if (!localRc) {
+#ifdef SFWP_DIRECT
+            n.delay = nextDelay;
+#endif
             slot.controlsChanged();
             if (result) *result = PanelCommit::applied;
         }
@@ -209,7 +216,7 @@ int snapshotPacket(Control &access, BufferDescription **out,
     const auto bytes = size_t(n.coefficientWords) * 4;
     if (!sfwp::host::valid(packet) || n.coefficientWords < 0 ||
         (bytes && !sfwp::host::validBytes(packet->data, bytes)) ||
-        packet->offset != n.offset || packet->words != n.coefficientWords) {
+        packet->offset != targetOffset || n.offset != targetOffset || packet->words != n.coefficientWords) {
         callback(WP17_RELEASE, packet, nullptr);
         return SF_SIZE;
     }
@@ -248,7 +255,7 @@ int snapshotPacket(Control &access, BufferDescription **out,
     if (count) n.markCoefsDirty();
     const uint64_t packetRev = n.desiredCoefRev;
     if (out) {
-        n.deliveredCoefs(packetRev);
+        n.deliveredCoefs(packetRev, targetOffset, generation);
         *out = packet;
         return SF_OK;
     }
@@ -264,10 +271,22 @@ int snapshotPacket(Control &access, BufferDescription **out,
             status = SF_STATE;
             if (result) *result = PanelCommit::resync;
         } else if (unchanged) {
+#ifdef SFWP_DIRECT
+            WsgDelayPlan nextDelay{};
+            const bool delayOk = delivered || n.planDelay(n.delayConfig.rate, nextDelay);
+            status = delayOk ? sfwpCommitControls(&slot.h, changes, count) : SF_FORMAT;
+#else
             status = sfwpCommitControls(&slot.h, changes, count);
+#endif
             if (!status) {
-                if (delivered) slot.syncDelayTracking();
-                else slot.controlsChanged();
+                if (delivered) {
+                    slot.syncDelayTracking();
+                } else {
+#ifdef SFWP_DIRECT
+                    n.delay = nextDelay;
+#endif
+                    slot.controlsChanged();
+                }
             }
         } else if (!current(true)) {
             status = SF_STATE;
@@ -277,7 +296,9 @@ int snapshotPacket(Control &access, BufferDescription **out,
         if (!status && result) *result = PanelCommit::applied;
     }
     const int released = callback(WP17_RELEASE, packet, nullptr);
-    if (delivered && !status && generation == n.bindingGeneration) n.deliveredCoefs(packetRev);
+    if (delivered && !status && generation == n.bindingGeneration) {
+        n.deliveredCoefs(packetRev, targetOffset, generation);
+    }
     return status ? status : released;
 }
 
@@ -307,12 +328,24 @@ int userEdits(Control &access, sfwp::controls::Change *changes, unsigned count, 
         changed = changed || c.value != c.before;
     }
     if (!changed) return SF_OK;
-    const auto &n = *slot.native;
+    auto &n = *slot.native;
     const auto epoch = slot.recallEpoch;
+    auto commitLocalOffline = [&]() -> int {
+#ifdef SFWP_DIRECT
+        WsgDelayPlan nextDelay{};
+        if (!n.planDelay(n.delayConfig.rate, nextDelay)) return SF_FORMAT;
+#endif
+        const int localRc = sfwpCommitControls(&slot.h, changes, count);
+        if (!localRc) {
+#ifdef SFWP_DIRECT
+            n.delay = nextDelay;
+#endif
+            slot.controlsChanged();
+        }
+        return localRc;
+    };
     if (!n.primaryView) {
-        int rc = sfwpCommitControls(&slot.h, changes, count);
-        if (!rc) slot.controlsChanged();
-        return rc;
+        return commitLocalOffline();
     }
     uint32_t setup = 0;
     if (slot.api().WP_GetActiveSetupType(&slot.h, &setup)) return SF_STATE;
@@ -330,13 +363,13 @@ int userEdits(Control &access, sfwp::controls::Change *changes, unsigned count, 
     } else if (n.allocate && !n.paused && slot.requested && slot.prepared) {
         rc = snapshotPacket(access, nullptr, changes, count, &result);
         // The original packet is released and the dispatch guard has unwound.
-        if (result == PanelCommit::resync) flushDirtyCoefs(access);
-    } else {
-        rc = sfwpCommitControls(&slot.h, changes, count);
-        if (!rc) {
-            slot.controlsChanged();
-            result = PanelCommit::applied;
+        if (result == PanelCommit::resync && n.coefsDirty && n.allocate &&
+            !n.paused && access.isTopLevel() && slot.requested && slot.prepared) {
+            (void)snapshotPacket(access, nullptr);
         }
+    } else {
+        rc = commitLocalOffline();
+        if (!rc) result = PanelCommit::applied;
     }
     if (result == PanelCommit::applied && current(true)) {
         presetModified(access, setup);
@@ -406,7 +439,9 @@ void flushDirtyCoefs(Control &guard) {
     auto &s = *guard.slot;
     auto &n = *s.native;
     if (n.coefsDirty && n.allocate && !n.paused && guard.isTopLevel() && s.requested && s.prepared) {
-        (void)snapshotPacket(guard, nullptr);
+        if (n.inCoefBackoff()) return;
+        const int rc = snapshotPacket(guard, nullptr);
+        if (rc && n.coefsDirty) n.armCoefBackoff();
     }
 }
 
@@ -453,7 +488,13 @@ API WP_LocateDSP(void *key, const void *location, int *, int *) {
         if (!s.suspend()) return SF_STATE;
         // Even identical offsets may now refer to another engine or segment.
         s.native->relocateTelemetry(state);
+        if (s.native->offset != coef || !s.native->located ||
+            s.native->deliveredCoefOffset != coef ||
+            s.native->deliveredCoefGen != s.native->bindingGeneration) {
+            s.native->coefsDirty = true;
+        }
         s.native->offset = coef;
+        s.native->clearCoefBackoff();
         s.native->located = true;
         return WP_SetProcessActive(key, true);
     });

@@ -122,6 +122,55 @@ int main() {
     moved.close();
     CHECK(listenerA.pollCommand(rx, retry + 52) == sfwp::CueLinkState::Idle, "close releases owner");
 
+    // 7. Uninitialized magic==0 reports Idle (race-free open before creator finishes init);
+    //    corrupt non-zero magic reports Invalid.
+    WsgCueLinkSharedBlock zeroShm{};
+    sfwp::CueLinkBus earlyRx;
+    CHECK(earlyRx.openAttached(&zeroShm), "attach zeroed shm");
+    CHECK(earlyRx.pollCommand(rx, 100u) == sfwp::CueLinkState::Idle, "magic==0 treated as uninitialized Idle");
+    CHECK(!earlyRx.isReceiverAlive(100u) && !earlyRx.isSenderSuperseded(101u, 100u), "zeroed shm predicates false");
+    zeroShm.magic = 0xdeadbeefu;
+    zeroShm.version = WSG_CUE_LINK_VERSION;
+    CHECK(earlyRx.pollCommand(rx, 100u) == sfwp::CueLinkState::Invalid, "corrupt magic reports Invalid");
+
+    // 8. lease_ms hard-clamped to WSG_CUE_LINK_MAX_LEASE_MS (2000ms), isSenderSuperseded,
+    //    receiver digest protection against stale preempted single-word store, and isReceiverAlive 50ms write-busy.
+    wsg_cue_link_block_init(&zeroShm);
+    sfwp::CueLinkBus txA, txB, rxCheck;
+    CHECK(txA.openAttached(&zeroShm) && txB.openAttached(&zeroShm) && rxCheck.openAttached(&zeroShm), "reattach");
+    CHECK(rxCheck.heartbeatReceiver(303u, 5000u, 7001u), "rxCheck heartbeat");
+    CHECK(txA.isReceiverOnline(5100u) && txA.isReceiverAlive(5100u), "rxCheck online & alive");
+
+    // Simulate active <50ms receiver heartbeat write in progress vs >=50ms dead writer
+    const uint32_t savedRxSeq = zeroShm.receiver_seq;
+    zeroShm.receiver_reserved = 5120u;
+    zeroShm.receiver_seq = savedRxSeq | 1u;
+    CHECK(!txA.isReceiverOnline(5140u), "isReceiverOnline false while odd");
+    CHECK(txA.isReceiverAlive(5140u), "isReceiverAlive true during <50ms write-busy");
+    CHECK(!txA.isReceiverAlive(5175u), "isReceiverAlive false once odd lock >=50ms stale");
+    zeroShm.receiver_seq = savedRxSeq;
+    zeroShm.receiver_reserved = 0u;
+
+    // Simulate late single-word store on receiver_instance_id from preempted writer:
+    // digest mismatch must reject contaminated receiver snapshot instead of spoofing Superseded.
+    const uint64_t validId = zeroShm.receiver_instance_id;
+    zeroShm.receiver_instance_id = 999u;
+    CHECK(!rxCheck.isReceiverSuperseded(303u, 7001u), "contaminated receiver word rejected by digest");
+    CHECK(rxCheck.pollCommand(rx, 5150u, 303u, 7001u) == sfwp::CueLinkState::Invalid,
+          "pollCommand with rx rejects contaminated receiver slot");
+    zeroShm.receiver_instance_id = validId;
+    CHECK(rxCheck.pollCommand(rx, 5150u, 303u, 7001u) == sfwp::CueLinkState::Idle, "restored receiver slot valid");
+
+    // Clamp huge lease (60000ms -> 2000ms) & verify isSenderSuperseded
+    CHECK(txA.publish(8001u, tx, 6000u, 60000u, 7001u), "txA publish huge lease");
+    CHECK(zeroShm.lease_ms == WSG_CUE_LINK_MAX_LEASE_MS, "lease_ms clamped to 2000ms");
+    CHECK(!txA.isSenderSuperseded(8001u, 6500u, 7001u), "self sender not superseded");
+    CHECK(txB.isSenderSuperseded(8002u, 6500u, 7001u), "other instance same pid sees sender superseded");
+    CHECK(txB.isSenderSuperseded(8001u, 6500u, 7002u), "same instance other pid sees sender superseded");
+    CHECK(rxCheck.pollCommand(rx, 8000u, 303u, 7001u) == sfwp::CueLinkState::Active, "alive at +2000ms");
+    CHECK(rxCheck.pollCommand(rx, 8001u, 303u, 7001u) == sfwp::CueLinkState::Idle, "expired at +2001ms");
+    CHECK(!txB.isSenderSuperseded(8002u, 8001u, 7001u), "expired sender no longer supersedes");
+
     std::puts("PASS: cue_link_test");
     return 0;
 }

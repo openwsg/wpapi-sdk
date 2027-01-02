@@ -42,37 +42,50 @@ int setRefs(Control &access,int index,int64_t x,int64_t y){
     return s.api().WP_SetAutomationRefCons(&s.h,index,x,y);
 }
 }
-extern "C" int sfwpProxyScale(void *instance,const char *name,bool set,double *value){
+extern "C" int sfwpProxyScale(void *scope,void *instance,const char *name,bool set,double *value){
     if(!name || !sfwp::host::valid(value))return SF_INVALID;
+    const auto *rpcAccess=static_cast<RpcAccess*>(scope);
+    if(rpcAccess && rpcAccess->access.slot && &rpcAccess->access.slot->h==instance){
+        auto &item=*rpcAccess->access.slot;
+        auto property=scalingProperty(item,name);
+        if(!property)return SFWP_UNSUPPORTED;
+        return set?updateScale(item,property,*value):readScale(item,property,value);
+    }
     return sfproxy::withSlotByHandle(instance,[name,set,value](Control &,Slot &item) -> int {
         auto property=scalingProperty(item,name);
         if(!property)return SFWP_UNSUPPORTED;
         return set?updateScale(item,property,*value):readScale(item,property,value);
     });
 }
-// Linked into this proxy build only. The core can notify its adapter without
-// following a pointer supplied by an API3 message or a caller's extra field.
-extern "C" int sfwpProxyControl(void *instance,const char *op,double value,uint64_t *sceneSize){
+// Linked into this proxy build only. Reuse the top-level RpcAccess guard so
+// API3 lifecycle calls never artificially inflate Slot::depth above 1.
+extern "C" int sfwpProxyControl(void *scope,void *instance,const char *op,double value,uint64_t *sceneSize){
     if(!op || (sceneSize && !sfwp::host::valid(sceneSize)))return SF_INVALID;
-    return sfproxy::withSlotByHandle(instance,[op,value,sceneSize](Control &,Slot &item) -> int {
+    auto dispatchLocked=[&](Control &guard,Slot &item) -> int {
         if(sceneSize){
-            if(!std::strcmp(op,"RawChunkSize"))return WP_GetChunkSize(item.key.load(),sceneSize,false,0);
+            if(!std::strcmp(op,"RawChunkSize"))return getChunkSizeLocked(item,sceneSize,false,0);
             if(!std::strcmp(op,"GetChunkSize"))return sfscene::output(item,sceneSize,nullptr);
             return SFWP_UNSUPPORTED;
         }
-        auto *key=item.key.load();
-        if(!std::strcmp(op,"InitInstanceData"))return WP_InitInstanceData(key);
-        if(!std::strcmp(op,"InitAlg"))return WP_InitAlg(key);
-        if(!std::strcmp(op,"ResetAudioBuffers"))return WP_ResetAudioBuffers(key);
-        if(!std::strcmp(op,"SetProcessActive"))return WP_SetProcessActive(key,value!=0);
+        if(!std::strcmp(op,"InitInstanceData"))return initInstanceDataLocked(guard,item);
+        if(!std::strcmp(op,"InitAlg"))return initAlgLocked(guard,item);
+        if(!std::strcmp(op,"ResetAudioBuffers"))return sfproxy::resetAudioBuffersLocked(item);
+        if(!std::strcmp(op,"SetProcessActive"))return setProcessActiveLocked(item,value!=0);
         if(!std::strcmp(op,"ChangeSampleRate")){
             if(!(value>=SFWP_MIN_SAMPLE_RATE && value<=INT32_MAX) || value!=std::floor(value))return SF_INVALID;
-            return WP_ChangeSampleRate(key,int(value));
+            return changeSampleRateLocked(guard,item,int(value),true);
         }
         if(!std::strcmp(op,"SetActualScalingFactor"))return updateScale(item,&item.native->actualScale,value);
         if(std::strcmp(op,"SetNeedToRedrawGUI"))return SFWP_UNSUPPORTED;
         item.native->invalidateViews();
         return SF_OK;
+    };
+    const auto *rpcAccess=static_cast<RpcAccess*>(scope);
+    if(rpcAccess && rpcAccess->access.slot && &rpcAccess->access.slot->h==instance){
+        return dispatchLocked(rpcAccess->access,*rpcAccess->access.slot);
+    }
+    return sfproxy::withSlotByHandle(instance,[&](Control &guard,Slot &item) -> int {
+        return dispatchLocked(guard,item);
     });
 }
 extern "C" int sfwpDispatchRpc(SfCall*,void*);
@@ -144,17 +157,21 @@ extern "C" int sfwpProxyMapping(void *scope,const SfCall *call,int resource){
     const auto *rpcAccess=static_cast<RpcAccess*>(scope);
     if(!rpcAccess || &rpcAccess->local!=call)return SFWP_UNSUPPORTED;
     auto *s=rpcAccess->access.slot;
-    if(!s || &s->h!=call->instance || !rpcAccess->access.isTopLevel())return SF_STATE;
+    if(!s || &s->h!=call->instance || !rpcAccess->access.isTopLevel() || !s->b.assignBytes)return SF_STATE;
     // The typed API3 wrapper owns the output WCStMemObj and a separate
     // JSON acknowledgement. Never treat a plain SfCall as that wrapper.
     auto *wrapper=rpcAccess->original;
     using Wrapper=sfwp::manager_xml::ReturnMemobj;
-    if(call->binary || call->binaryBytes || call->extra || !call->reply || call->replyCapacity!=1023 ||
-       !sfwp::host::validBytes(wrapper,sizeof(Wrapper)) ||
-       uintptr_t(call->request)!=uintptr_t(wrapper)+offsetof(Wrapper,request))return SFWP_UNSUPPORTED;
+    if(!sfwp::manager_xml::validWrapperEnvelope(wrapper,*call))return SFWP_UNSUPPORTED;
     auto assign=[&](const unsigned char *p,size_t bytes){
         return s->b.assignBytes(wrapper+offsetof(Wrapper,memory),reinterpret_cast<const char*>(p),bytes);
     };
+    if(resource>0){
+        std::string diskXml;
+        if(sfwp::manager_xml::readBundleResourceBytes("PageTable/"+std::to_string(resource)+".xml",diskXml)){
+            return assign(reinterpret_cast<const unsigned char*>(diskXml.data()),diskXml.size());
+        }
+    }
 #include "mapping.inc"
 }
 #endif
@@ -444,17 +461,25 @@ API WP_TransportChange(void *key,bool playing,bool cycling,int start,int end){
 }
 static_assert(std::is_same_v<decltype(WP_TransportChange),Wp17TransportChange>);
 API WP_InitAlgToHardware(void *key,Wp17ExecCallback allocate,int64_t reference,int rate){
-    return sfproxy::withControl(key,[key,allocate,reference,rate](Control &guard,Slot &s) -> int {
+    return sfproxy::withControl(key,[allocate,reference,rate](Control &guard,Slot &s) -> int {
         if(!allocate || rate<SFWP_MIN_SAMPLE_RATE || uint32_t(rate)>s.b.rateLimit)return SF_INVALID;
         if(!guard.isTopLevel())return SF_STATE;
         auto &n=*s.native;
         const bool previouslyLocated=n.located;
         n.located=false;
-        int rc=WP_ChangeSampleRate(key,rate);
+        int rc=changeSampleRateLocked(guard,s,rate,false);
         if(rc){n.located=previouslyLocated;return rc;}
         n.releaseCapture();
         for(auto &contact:n.fingers[1])contact={};
         endGestures(guard);
+        if(n.pending){
+            n.pending=false;
+            if(n.meterBufAllocate!=allocate || n.meterBufReference!=reference){
+                // Abandoned in-flight DMA on a torn-down hardware reference:
+                // retire descriptor pointers without invoking oldAlloc on dead oldRef.
+                n.clearMeterBufFields();
+            }
+        }
         sfproxy::releaseStaleMeterBuffer(guard);
         // A new allocator/reference is a new packet address space. SG child
         // instances start at offset 0 and can run without any LocateDSP call.
@@ -471,6 +496,8 @@ API WP_InitAlgToHardware(void *key,Wp17ExecCallback allocate,int64_t reference,i
         if(rebind || n.meterBuf || n.remoteTelemetry.active || n.spectrumActive){
             n.invalidateTelemetryLifecycle(false);
         }
+        n.clearCoefBackoff();
+        n.coefsDirty=true;
         s.image=0;s.processor=-1;
         n.allocate=allocate;n.reference=reference;
         return SF_OK;

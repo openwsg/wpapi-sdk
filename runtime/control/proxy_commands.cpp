@@ -15,7 +15,10 @@ static int command(Control &guard, const char *str, void *reply) {
     char buf[512]{};
     SfText out{buf, sizeof(buf), 0};
     const int rc = slot.api().WP_TextCommandWithReply(&slot.h, str, &out);
-    if (!rc && !std::strcmp(str, "reset")) slot.controlsChanged();
+    if (!rc && !std::strcmp(str, "reset")) {
+        slot.native->invalidateViews();
+        slot.controlsChanged();
+    }
     if (rc || !reply) return rc;
     if (out.length >= sizeof(buf)) return SF_SIZE;
     try { return slot.b.assignBytes(reply, buf, out.length); }

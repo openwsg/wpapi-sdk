@@ -10,7 +10,16 @@ static const char wavesBinding[] = "OPENWSG_WAVESLIB_BIND=" SF_PROFILE_VERSION "
 // Single-TU owner of the stable 1024-cell instance pool and creation mutex.
 Slot cells[capacity];
 ControlMutex registry;
+std::atomic<bool> processTerminating{false};
 } // namespace
+
+bool isProcessTerminating() noexcept {
+    return processTerminating.load(std::memory_order_acquire);
+}
+
+void noteProcessTerminating() noexcept {
+    processTerminating.store(true, std::memory_order_release);
+}
 
 Slot *find(void *key) noexcept {
     if (!key) return nullptr;
@@ -42,7 +51,7 @@ Control::Control(void *key) {
     auto *s = find(key);
     if (!s) return;
     lock = std::unique_lock<ControlMutex>(s->control);
-    if (s->key.load() == key && s->h.object) {
+    if (s->key.load() == key && s->h.object && !s->deleting) {
         slot = s;
         if (++s->depth == 1) s->outerThread = std::this_thread::get_id();
     }
@@ -98,6 +107,7 @@ API WP_CreateInstance(void *key) {
             slot.native = std::move(native);
             slot.gestures = std::move(gestures);
             slot.requested = slot.prepared = false;
+            slot.deleting = false;
             slot.image = 0;
             slot.processor = -1;
             slot.releasePending = false;
@@ -119,12 +129,19 @@ API WP_CreateInstance(void *key) {
 
 API WP_DeleteInstance(void *key) {
     return sfproxy::withControl(key, [](sfproxy::Control &guard, sfproxy::Slot &s) -> int {
-        if (s.depth != 1 || !s.suspend()) return SF_STATE;
+        if (s.depth != 1 || !s.suspend() || s.deleting) return SF_STATE;
+        s.deleting = true;
+        struct DeleteGuard {
+            sfproxy::Slot &slot;
+            bool committed = false;
+            ~DeleteGuard() { if (!committed) slot.deleting = false; }
+        } deletingScope{s};
         sfproxy::endGestures(guard);
         int stop = s.api().WP_SetProcessActive(&s.h, false);
         if (stop) return stop;
         int rc = s.api().WP_DeleteInstance(&s.h);
         if (!rc) {
+            deletingScope.committed = true;
             // The internal handle is now closed. Release via the original
             // executor outside the slot lock before making the cell reusable.
             sfproxy::releaseStaleMeterBuffer(guard);
@@ -133,6 +150,8 @@ API WP_DeleteInstance(void *key) {
             s.native.reset();
             s.gestures.reset();
             s.b = {};
+            s.releasePending = false;
+            s.deleting = false;
         }
         return rc;
     });

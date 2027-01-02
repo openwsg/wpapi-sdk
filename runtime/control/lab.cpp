@@ -23,46 +23,55 @@ using sfproxy::RpcAccess;
 #define FORWARD0(name) API WP_##name(void *key){return sfproxy::withSlot(key,[](Slot &s)->int{return s.api().WP_##name(&s.h);});}
 #define FORWARD1(name,type) API WP_##name(void *key,type x){return sfproxy::withSlot(key,[x](Slot &s)->int{return s.api().WP_##name(&s.h,x);});}
 
+static int initInstanceDataLocked(Control &guard,Slot &s){
+    if(!s.suspend())return SF_STATE;
+    int rc=s.api().WP_SetProcessActive(&s.h,false);
+    if(!rc)rc=s.api().WP_InitInstanceData(&s.h);
+    if(!rc){
+        s.prepared=false;
+        s.clearLevels();
+        recalled(guard,false);
+        s.syncDelayTracking();
+    }
+    return rc;
+}
+static int initAlgLocked(Control &guard,Slot &s){
+    if(!s.suspend())return SF_STATE;
+    int rc=s.api().WP_SetProcessActive(&s.h,false);
+    if(!rc)rc=s.api().WP_InitAlg(&s.h);
+    s.prepared=!rc;
+    bool bumpEpoch=false;
+    if(!rc){
+        s.clearLevels();
+        bumpEpoch=s.native->bindingGeneration>0u && (s.native->located || s.native->remoteMetersActive());
+        s.native->invalidateTelemetryLifecycle(bumpEpoch);
+    }
+    if(!rc)rc=s.api().WP_SetProcessActive(&s.h,s.requested);
+    if(!rc && s.native->bindingGeneration>0u && s.native->located &&
+       s.native->allocate && !s.native->paused && guard.isTopLevel()){
+        (void)snapshotPacket(guard,nullptr);
+    }
+    return rc;
+}
+static int setProcessActiveLocked(Slot &s,bool on){
+    if(!s.suspend())return SF_STATE;
+    int rc=s.api().WP_SetProcessActive(&s.h,on && s.prepared);
+    if(!rc)s.requested=on;
+    return rc;
+}
 API WP_InitInstanceData(void *key){
     return sfproxy::withControl(key,[](Control &guard,Slot &s) -> int {
-        if(!s.suspend())return SF_STATE;
-        int rc=s.api().WP_SetProcessActive(&s.h,false);
-        if(!rc)rc=s.api().WP_InitInstanceData(&s.h);
-        if(!rc){
-            s.prepared=false;
-            s.clearLevels();
-            recalled(guard,false);
-            s.syncDelayTracking();
-        }
-        return rc;
+        return initInstanceDataLocked(guard,s);
     });
 }
 API WP_InitAlg(void *key){
     return sfproxy::withControl(key,[](Control &guard,Slot &s) -> int {
-        if(!s.suspend())return SF_STATE;
-        int rc=s.api().WP_SetProcessActive(&s.h,false);
-        if(!rc)rc=s.api().WP_InitAlg(&s.h);
-        s.prepared=!rc;
-        bool bumpEpoch=false;
-        if(!rc){
-            s.clearLevels();
-            bumpEpoch=s.native->bindingGeneration>0u && (s.native->located || s.native->remoteMetersActive());
-            s.native->invalidateTelemetryLifecycle(bumpEpoch);
-        }
-        if(!rc)rc=s.api().WP_SetProcessActive(&s.h,s.requested);
-        if(!rc && bumpEpoch && (s.native->telemetryDeclared || s.native->remoteMetersActive()) &&
-           s.native->allocate && !s.native->paused && !s.dispatching && s.depth==1){
-            (void)snapshotPacket(guard,nullptr);
-        }
-        return rc;
+        return initAlgLocked(guard,s);
     });
 }
 API WP_SetProcessActive(void *key,bool on){
     return sfproxy::withSlot(key,[on](Slot &s) -> int {
-        if(!s.suspend())return SF_STATE;
-        int rc=s.api().WP_SetProcessActive(&s.h,on && s.prepared);
-        if(!rc)s.requested=on;
-        return rc;
+        return setProcessActiveLocked(s,on);
     });
 }
 FORWARD0(CopySetup)
@@ -94,14 +103,14 @@ FORWARD1(GetNumChunks,int*)
 API WP_SetMute(void *key,bool x){
     return sfproxy::withSlot(key,[x](Slot &s) -> int {
         int rc=s.api().WP_SetMute(&s.h,x);
-        if(!rc)s.controlsChanged();
+        if(!rc){s.native->invalidateViews();s.controlsChanged();}
         return rc;
     });
 }
 API WP_SetBypass(void *key,bool x){
     return sfproxy::withSlot(key,[x](Slot &s) -> int {
         int rc=s.api().WP_SetBypass(&s.h,x);
-        if(!rc)s.controlsChanged();
+        if(!rc){s.native->invalidateViews();s.controlsChanged();}
         return rc;
     });
 }
@@ -109,47 +118,50 @@ API WP_SetBypass(void *key,bool x){
 #define SFWP_MIN_SAMPLE_RATE 8000
 #endif
 
+static int changeSampleRateLocked(Control &guard,Slot &s,int rate,bool pushToDsp=true){
+    if(rate<SFWP_MIN_SAMPLE_RATE || uint32_t(rate)>s.b.rateLimit)return SF_INVALID;
+#ifdef SFWP_DIRECT
+    const bool rateChanged=(s.native->delayConfig.rate!=uint32_t(rate));
+    WsgDelayPlan next{};
+    if(!s.native->planDelay(uint32_t(rate),next))return SF_FORMAT;
+#elif defined(SFWP_PARAMETER_DELAY)
+    const bool rateChanged=(s.native->telemetryLastRate!=0u && s.native->telemetryLastRate!=uint32_t(rate));
+    SfParams candidate{};
+    if(s.api().WP_UpdateAlgBuf(&s.h,&candidate))return SF_STATE;
+    candidate.rate=uint32_t(rate);
+    if(!sfwpCheckDelay(&candidate))return SF_FORMAT;
+#else
+    const bool rateChanged=(s.native->telemetryLastRate!=0u && s.native->telemetryLastRate!=uint32_t(rate));
+#endif
+    if(!s.suspend())return SF_STATE;
+    int rc=s.api().WP_SetProcessActive(&s.h,false);
+    if(!rc)rc=s.api().WP_ChangeSampleRate(&s.h,rate);
+    if(!rc)rc=s.api().WP_SetProcessActive(&s.h,s.requested && s.prepared);
+    if(!rc){
+#ifdef SFWP_DIRECT
+        s.native->delayConfig.rate=uint32_t(rate);
+        s.native->delay=next;
+#endif
+        s.native->telemetryLastRate=uint32_t(rate);
+        s.clearLevels();
+        s.native->invalidateTelemetryLifecycle(rateChanged && s.native->bindingGeneration>0u);
+        s.syncDelayTracking();
+    }
+#ifdef SFWP_DIRECT
+    if(!rc && rateChanged){
+        s.native->invalidateViews();
+        if(pushToDsp && s.native->allocate && !s.native->paused && guard.isTopLevel()){
+            (void)updateAlgorithm(guard);
+        }
+    }
+#else
+    (void)guard;(void)pushToDsp;
+#endif
+    return rc;
+}
 API WP_ChangeSampleRate(void *key,int rate){
     return sfproxy::withControl(key,[rate](Control &guard,Slot &s) -> int {
-        if(rate<SFWP_MIN_SAMPLE_RATE || uint32_t(rate)>s.b.rateLimit)return SF_INVALID;
-#ifdef SFWP_DIRECT
-        const bool rateChanged=(s.native->delayConfig.rate!=uint32_t(rate));
-        WsgDelayPlan next{};
-        if(!s.native->planDelay(uint32_t(rate),next))return SF_FORMAT;
-#elif defined(SFWP_PARAMETER_DELAY)
-        const bool rateChanged=(s.native->telemetryLastRate!=0u && s.native->telemetryLastRate!=uint32_t(rate));
-        SfParams candidate{};
-        if(s.api().WP_UpdateAlgBuf(&s.h,&candidate))return SF_STATE;
-        candidate.rate=uint32_t(rate);
-        if(!sfwpCheckDelay(&candidate))return SF_FORMAT;
-#else
-        const bool rateChanged=(s.native->telemetryLastRate!=0u && s.native->telemetryLastRate!=uint32_t(rate));
-#endif
-        if(!s.suspend())return SF_STATE;
-        int rc=s.api().WP_SetProcessActive(&s.h,false);
-        if(!rc)rc=s.api().WP_ChangeSampleRate(&s.h,rate);
-        if(!rc)rc=s.api().WP_SetProcessActive(&s.h,s.requested && s.prepared);
-        if(!rc){
-#ifdef SFWP_DIRECT
-            s.native->delayConfig.rate=uint32_t(rate);
-            s.native->delay=next;
-#endif
-            s.native->telemetryLastRate=uint32_t(rate);
-            s.clearLevels();
-            s.native->invalidateTelemetryLifecycle(rateChanged && s.native->bindingGeneration>0u);
-            s.syncDelayTracking();
-        }
-#ifdef SFWP_DIRECT
-        if(!rc && rateChanged){
-            s.native->invalidateViews();
-            if(s.native->allocate && !s.native->paused && s.depth==1 && !s.dispatching){
-                (void)updateAlgorithm(guard);
-            }
-        }
-#else
-        (void)guard;
-#endif
-        return rc;
+        return changeSampleRateLocked(guard,s,rate,true);
     });
 }
 API WP_GetPluginInfo_struct(void *key,uint32_t type,void *out,int64_t index){
@@ -186,17 +198,20 @@ API WP_GetPluginInfo_struct(void *key,uint32_t type,void *out,int64_t index){
         return SF_OK;
     });
 }
+static int getChunkSizeLocked(Slot &s,uint64_t *n,bool specific,uint32_t type){
+    if(!sfwp::host::valid(n))return SF_INVALID;
+    if(type==sfscene::id){
+        *n=0;return sfscene::output(s,n,nullptr);
+    }
+    int rc=s.api().WP_GetChunkSize(&s.h,n,specific,type);
+#ifdef SF_STATE_TRAILER
+    if(!rc)*n+=sizeof(SF_STATE_TRAILER)-1;
+#endif
+    return rc;
+}
 API WP_GetChunkSize(void *key,uint64_t *n,bool specific,uint32_t type){
     return sfproxy::withSlot(key,[&](Slot &s)->int{
-        if(!sfwp::host::valid(n))return SF_INVALID;
-        if(type==sfscene::id){
-            *n=0;return sfscene::output(s,n,nullptr);
-        }
-        int rc=s.api().WP_GetChunkSize(&s.h,n,specific,type);
-#ifdef SF_STATE_TRAILER
-        if(!rc)*n+=sizeof(SF_STATE_TRAILER)-1;
-#endif
-        return rc;
+        return getChunkSizeLocked(s,n,specific,type);
     });
 }
 API WP_GetChunk(void *key,uint32_t type,void *out,bool specific){
@@ -205,7 +220,7 @@ API WP_GetChunk(void *key,uint32_t type,void *out,bool specific){
         if(!s.b.assignBytes)return SF_STATE;
         if(type==sfscene::id)return sfscene::output(s,nullptr,out);
         uint64_t n=0;
-        int rc=WP_GetChunkSize(key,&n,specific,type);if(rc)return rc;
+        int rc=getChunkSizeLocked(s,&n,specific,type);if(rc)return rc;
         if(!n || n>1024*1024)return SF_SIZE;
         try{
             std::vector<char> data(n);

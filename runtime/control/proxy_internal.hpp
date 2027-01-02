@@ -58,7 +58,47 @@ sfbridge::EventDetails readEventDetails(const RuntimeProbes &probes, const void 
 
 namespace sfproxy {
 
+bool isProcessTerminating() noexcept;
+void noteProcessTerminating() noexcept;
+
 class ControlMutex {
+#ifdef _WIN32
+    SRWLOCK srw = SRWLOCK_INIT;
+    std::atomic<DWORD> owner{0};
+    uint32_t recursion = 0;
+public:
+    constexpr ControlMutex() noexcept = default;
+    ~ControlMutex() = default;
+    ControlMutex(const ControlMutex &) = delete;
+    ControlMutex &operator=(const ControlMutex &) = delete;
+    void lock() noexcept {
+        const DWORD self = GetCurrentThreadId();
+        if (owner.load(std::memory_order_relaxed) == self) {
+            ++recursion;
+            return;
+        }
+        AcquireSRWLockExclusive(&srw);
+        owner.store(self, std::memory_order_relaxed);
+        recursion = 1u;
+    }
+    void unlock() noexcept {
+        if (--recursion == 0u) {
+            owner.store(0u, std::memory_order_relaxed);
+            ReleaseSRWLockExclusive(&srw);
+        }
+    }
+    bool try_lock() noexcept {
+        const DWORD self = GetCurrentThreadId();
+        if (owner.load(std::memory_order_relaxed) == self) {
+            ++recursion;
+            return true;
+        }
+        if (!TryAcquireSRWLockExclusive(&srw)) return false;
+        owner.store(self, std::memory_order_relaxed);
+        recursion = 1u;
+        return true;
+    }
+#else
     CRITICAL_SECTION section;
 public:
     ControlMutex() noexcept { InitializeCriticalSection(&section); }
@@ -68,6 +108,7 @@ public:
     void lock() noexcept { EnterCriticalSection(&section); }
     void unlock() noexcept { LeaveCriticalSection(&section); }
     bool try_lock() noexcept { return TryEnterCriticalSection(&section) != 0; }
+#endif
 };
 
 struct Slot {
@@ -80,7 +121,7 @@ struct Slot {
     std::atomic<void *> key{nullptr};
     unsigned depth = 0;
     std::thread::id outerThread{};
-    bool requested = false, prepared = false, dispatching = false;
+    bool requested = false, prepared = false, dispatching = false, deleting = false;
     uint64_t recallEpoch = 0;
     bool releasePending = false;
     std::unique_ptr<sfwp::automation::Gesture[]> gestures;
@@ -240,6 +281,7 @@ int userEdits(Control &access, sfwp::controls::Change *changes, unsigned count, 
 int updateAlgorithm(Control &guard);
 int commitMidiControlChange(Control &guard, const SfMidi &cc);
 int resetClipChannel(Control &guard, uint32_t ch);
+int resetAudioBuffersLocked(Slot &s);
 void flushDirtyCoefs(Control &guard);
 void releaseStaleMeterBuffer(Control &guard);
 
