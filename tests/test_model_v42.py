@@ -195,6 +195,46 @@ class TestComputeSchema(unittest.TestCase):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "unsupported"):
                 self.parse(dsp=dict(self.cfg["dsp"], legacy_exceptions=value))
 
+    def test_fourcc_alphanumeric_manifest_traversal_collision_and_version_escape(self):
+        import hashlib
+        # FourCCs with whitespace, quotes, or punctuation must be rejected.
+        for bad_cc in ("A B1", "S;GN", '"BAD', "A/B1", "A\tB1"):
+            doc = dict(schema=1, plugins=[dict(family=bad_cc, bundle="Demo.bundle", repository="openwsg/wpapi-sdk",
+                       guid="7ea7416c-f315-4a16-a18b-e8bb34011d90", components={"Nx1A": "Run"},
+                       capabilities=dict(topology="sample_block", fault_policy="bypass_dry"))], retired=[])
+            with self.subTest(fourcc=bad_cc), self.assertRaisesRegex(ValueError, "FourCC"):
+                validate_registry_doc(doc)
+
+        # assets_manifest path traversal outside manifest directory or outside repo must fail closed.
+        outside = self.project.parent / f"secret_{self.project.name}.bin"
+        outside.write_bytes(b"secret")
+        self.addCleanup(outside.unlink, missing_ok=True)
+        sha = hashlib.sha256(b"secret").hexdigest()
+        models_dir = self.project / "models"
+        models_dir.mkdir()
+        (models_dir / "escape.json").write_text(json.dumps({f"../../{outside.name}": {"bytes": 6, "sha256": sha}}))
+        with self.assertRaisesRegex(ValueError, "escapes"):
+            self.parse(dsp=dict(self.cfg["dsp"], assets_manifest="models/escape.json"))
+        with self.assertRaisesRegex(ValueError, "escapes"):
+            self.parse(dsp=dict(self.cfg["dsp"], assets_manifest="../outside_manifest.json"))
+
+        # Colliding sanitized stems (e.g. a/gru-1.bin vs b/gru_1.bin) must fail closed.
+        for sub, fname in (("a", "gru-1.bin"), ("b", "gru_1.bin")):
+            (models_dir / sub).mkdir()
+            (models_dir / sub / fname).write_bytes(b"weights")
+        wsha = hashlib.sha256(b"weights").hexdigest()
+        (models_dir / "collide.json").write_text(json.dumps({
+            "a/gru-1.bin": {"bytes": 7, "sha256": wsha},
+            "b/gru_1.bin": {"bytes": 7, "sha256": wsha},
+        }))
+        with self.assertRaisesRegex(ValueError, "colliding asset key"):
+            self.parse(dsp=dict(self.cfg["dsp"], assets_manifest="models/collide.json"))
+
+        # Malformed or preprocessor-injecting plugin versions must be rejected.
+        for bad_ver in ('1.0"\n#error injected', "1..2", "", " unknown"):
+            with self.subTest(version=bad_ver), self.assertRaisesRegex(ValueError, "version"):
+                self.parse(profiles={"release": {"publishable": True, "version": bad_ver}})
+
 
 if __name__ == "__main__":
     unittest.main()

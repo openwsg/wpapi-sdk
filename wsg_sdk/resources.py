@@ -11,8 +11,7 @@ import yaml
 
 from . import SDK_ROOT, sha256_bytes
 
-MAX_PARAMETERS = 1024
-MAX_ROWS = 128
+MAX_PARAMETERS, MAX_ROWS = 1024, 128
 V17_RESOURCE_DIRS = frozenset(json.loads((SDK_ROOT / "profiles/waves_v17.json").read_text(encoding="utf-8"))["resource_dirs"])
 SKIN_EXTENSIONS = frozenset({"", ".xml", ".json", ".png", ".webp", ".svg"})
 PNG_MAGIC, CUR_MAGIC, ICO_MAGIC = b"\x89PNG\r\n\x1a\n", b"\x00\x00\x02\x00", b"\x00\x00\x01\x00"
@@ -22,7 +21,6 @@ SCALARS = (
     "DSPCode", "IdleCodeResID", "IdleDSPCode",
 )
 NUMERIC_FIELDS = {"NumInputs", "NumSideChainInputs", "NumOutputs", "MaxSampleRate", "States", "Coefs"}
-# Declaration order is also the generated ControlStyle enum order.
 CONTROL_DIRECTIONS = {
     "Slider": ("horizontal", "vertical"), "RotationKnob": ("horizontal", "vertical"),
     "TextKnob": ("horizontal", "vertical"), "Toggle": ("toggle",),
@@ -86,48 +84,38 @@ def read_xml(path: Path, expected_root: str, *, default: bytes | None = None) ->
 
 def parse_parameter(node: ET.Element) -> dict[str, Any]:
     ident = node.get("Name", "")
-
     def check(ok: bool, detail: str) -> None:
         require(ok, f"ParamXML {ident}: {detail}")
-
     def one(path: str, optional: bool = False) -> ET.Element | None:
         matches = node.findall(path)
         check(len(matches) == 1 or (optional and not matches), f"expected one {path}")
         return matches[0] if matches else None
-
     def num(txt: str | None, field_name: str) -> float:
-        try:
-            v = float(txt or "")
-        except (ValueError, TypeError):
-            raise ValueError(f"ParamXML {ident}: invalid {field_name}") from None
+        try: v = float(txt or "")
+        except (ValueError, TypeError): raise ValueError(f"ParamXML {ident}: invalid {field_name}") from None
         check(math.isfinite(v), f"nonfinite {field_name}")
         return v
-
     def field(path: str, default: str | None = None) -> str:
         item = one(path, default is not None)
         return (item.text or "").strip() if item is not None else (default or "")
 
     check(bool(re.fullmatch(r"PARAM_[A-Z0-9_]+", ident)), "parameter name")
     check(set(node.attrib) == {"Name"}, "unsupported inheritance or array")
-    known = {
-        "Scale", "InitialValue", "ResetValue", "Label", "Units", "DisplayFunction",
-        "DisplayStrings", "IgnoreOnPresetLoad", "LinkGroups",
-    }
+    known = {"Scale", "InitialValue", "ResetValue", "Label", "Units", "DisplayFunction",
+             "DisplayStrings", "IgnoreOnPresetLoad", "LinkGroups"}
     check(all(ch.tag in known for ch in node), "unsupported parameter fields")
     label, unit = field("Label"), field("Units", "")
     check(bool(re.fullmatch(r"[A-Za-z0-9_ ./-]{1,31}", label)), "label")
     check(bool(re.fullmatch(r"[a-zA-Z0-9% /.-]{0,12}", unit)), "units")
 
-    ignore_node = one("IgnoreOnPresetLoad", True)
-    ignore_preset = False
+    ignore_node, ignore_preset = one("IgnoreOnPresetLoad", True), False
     if ignore_node is not None:
         check(not ignore_node.attrib and not len(ignore_node), "invalid IgnoreOnPresetLoad")
         itxt = (ignore_node.text or "").strip()
         check(itxt in ("true", "false"), "IgnoreOnPresetLoad must be true or false")
         ignore_preset = itxt == "true"
 
-    groups_node = one("LinkGroups", True)
-    link_groups: set[int] = set()
+    groups_node, link_groups = one("LinkGroups", True), set()
     if groups_node is not None:
         check(not groups_node.attrib, "unsupported LinkGroups attributes")
         for ch in groups_node:
@@ -142,11 +130,8 @@ def parse_parameter(node: ET.Element) -> dict[str, Any]:
     check(scale is not None and not scale.attrib and len(scale) == 4, "invalid Scale")
     mode = field("Scale/ScaleType")
     lo, hi, res = [num(field("Scale/" + k), k) for k in ("Minimum", "Maximum", "Resolution")]
-    check(
-        mode in ("linear", "logarithmic", "toggle", "bipolar", "frequency")
-        and lo < hi and res > 0 and math.isfinite(hi - lo) and math.isfinite((hi - lo) / res),
-        "invalid scale range",
-    )
+    check(mode in ("linear", "logarithmic", "toggle", "bipolar", "frequency")
+          and lo < hi and res > 0 and math.isfinite(hi - lo) and math.isfinite((hi - lo) / res), "invalid scale range")
     is_log = mode in ("logarithmic", "frequency")
     if is_log:
         check(lo > 0 and math.isfinite(hi / lo) and math.ceil(lo / res) <= math.floor(hi / res), "invalid log scale")
@@ -159,20 +144,16 @@ def parse_parameter(node: ET.Element) -> dict[str, Any]:
 
     def read_val(key: str, default: float | None = None) -> float:
         item = one(key, default is not None)
-        if item is None:
-            return float(default or 0.0)
+        if item is None: return float(default or 0.0)
         x = num(item.text, key)
         check(set(item.attrib) == {"Type"} and not len(item), f"unsupported {key}")
         typ = item.get("Type")
         if typ == "state":
             check(0 <= x <= (choices - 1 if choices else 1000), f"{key} state out of range")
             if not choices:
-                if is_log:
-                    base, x = 0.0, lo * (hi / lo) ** (x * 0.001)
-                elif mode == "bipolar":
-                    base, x = 0.0, (lo * (1.0 - x / 500.0) if x < 500.0 else hi * ((x - 500.0) / 500.0))
-                else:
-                    base, x = lo, lo + (hi - lo) * (x * 0.001)
+                if is_log: base, x = 0.0, lo * (hi / lo) ** (x * 0.001)
+                elif mode == "bipolar": base, x = 0.0, (lo * (1.0 - x / 500.0) if x < 500.0 else hi * ((x - 500.0) / 500.0))
+                else: base, x = lo, lo + (hi - lo) * (x * 0.001)
                 x = min(hi, max(lo, base + math.floor((x - base) / res + 0.5) * res))
         else:
             check(typ == "RealWorld", f"unsupported {key} type: {typ}")
@@ -181,8 +162,7 @@ def parse_parameter(node: ET.Element) -> dict[str, Any]:
 
     initial = read_val("InitialValue")
     reset = read_val("ResetValue", initial)
-    display = field("DisplayFunction", "")
-    strings = one("DisplayStrings", True)
+    display, strings = field("DisplayFunction", ""), one("DisplayStrings", True)
     names: list[str] = []
     precision = -1
     if display == "DisplayOnOff":
@@ -204,11 +184,9 @@ def parse_parameter(node: ET.Element) -> dict[str, Any]:
         check(bool(re.fullmatch(r"DisplayFloat[0-6]", display)), "unsupported DisplayFunction " + display)
         precision = int(display[-1])
     check(strings is None or display == "DisplayRealWorldString", "unexpected DisplayStrings")
-    return dict(
-        id=ident, scale=mode, resolution=res, choices=choices, reset=reset, display=display,
-        precision=precision, captions=names, ignore_on_preset_load=ignore_preset,
-        link_groups=sorted(link_groups), values=(label, unit, lo, hi, initial, 1.0 if choices else res),
-    )
+    return dict(id=ident, scale=mode, resolution=res, choices=choices, reset=reset, display=display,
+                precision=precision, captions=names, ignore_on_preset_load=ignore_preset,
+                link_groups=sorted(link_groups), values=(label, unit, lo, hi, initial, 1.0 if choices else res))
 
 
 @dataclass(frozen=True)
@@ -232,11 +210,8 @@ class RouteCandidate:
         require(f["NumSideChainInputs"] <= f["NumInputs"], "sidechain exceeds NumInputs")
         if processor:
             opts = f.get("CanRunOn", ())
-            ok = (
-                processor in opts
-                or (processor in ("x86", "AVX", "AVX512") and "Anyx86" in opts)
-                or (processor == "AVX512" and "AVX" in opts)
-            )
+            ok = (processor in opts or (processor in ("x86", "AVX", "AVX512") and "Anyx86" in opts)
+                  or (processor == "AVX512" and "AVX" in opts))
             require(ok, f"unsupported processor {processor}")
         return self
 
@@ -255,74 +230,53 @@ class ProcessTable:
                 self.descriptions[ident] = (layer, d)
             for sub in root.findall("SubComponent"):
                 comp = xml_text(sub.find("SubComponentType"))
-                require(len(comp) == 4, f"bad SubComponentType: {comp!r}")
+                require(comp == "????" or bool(re.fullmatch(r"[A-Za-z0-9]{4}", comp)), f"bad SubComponentType: {comp!r}")
                 sub_aff = sub.get("BlockAffiliation", "").strip()
                 for m in sub.findall("ProcessCodeMatch"):
                     m_aff = m.get("BlockAffiliation", "").strip() or sub_aff
                     for thng in m.findall("thng"):
                         t_aff = thng.get("BlockAffiliation", "").strip() or m_aff
                         cond = tuple(sorted((k, v) for k, v in thng.attrib.items() if k != "BlockAffiliation"))
-                        target = self.defaults if comp == "????" else self.matches
-                        target.append((comp, xml_text(thng), cond, m, t_aff))
+                        (self.defaults if comp == "????" else self.matches).append((comp, xml_text(thng), cond, m, t_aff))
 
     def candidates(self, platform: str):
         for idx, (comp, kind, cond, m, aff) in enumerate(self.matches):
-            refs: list[str] = []
-            fields: dict[str, Any] = {}
-            external: list[dict[str, Any]] = []
-            unresolved: list[str] = []
-            conditions = list(cond)
-            resolved_aff = aff
+            refs, fields, external, unresolved, conditions, resolved_aff = [], {}, [], [], list(cond), aff
             blocks = [(c, t, a) for _, k, c, t, a in self.defaults if k == kind] + [((), m, aff)]
             for flags, block, block_aff in blocks:
                 conditions.extend(flags)
-                if block_aff:
-                    resolved_aff = block_aff
+                if block_aff: resolved_aff = block_aff
                 for ref in block.findall("ProcessCodeDescriptionID"):
-                    if ref.get("OS", platform) != platform:
-                        continue
+                    if ref.get("OS", platform) != platform: continue
                     ident = xml_text(ref)
                     if ident not in self.descriptions:
-                        unresolved.append("missing:" + ident)
-                        continue
+                        unresolved.append("missing:" + ident); continue
                     layer, desc = self.descriptions[ident]
                     refs.append(layer + ":" + ident + ("!" if ref.get("final") == "yes" else ""))
                     for x in desc:
                         key, val = x.tag, xml_text(x)
                         if key == "ExternalReq":
-                            external.append({
-                                "description": ident,
-                                "space": xml_text(x.find("memSpace")),
-                                "size": xml_text(x.find("theSize")),
-                                "cyclic": x.find("cyclic") is not None,
-                                "access_count": xml_text(x.find("accessCount")),
-                            })
+                            external.append(dict(description=ident, space=xml_text(x.find("memSpace")),
+                                                 size=xml_text(x.find("theSize")), cyclic=x.find("cyclic") is not None,
+                                                 access_count=xml_text(x.find("accessCount"))))
                         elif key == "CanRunOn":
                             fields[key] = tuple(xml_text(n) for n in x.findall("ProcessorSpecific"))
                         elif key in SCALARS:
                             if key in NUMERIC_FIELDS or (key == "resID" and val.isdigit()):
-                                try:
-                                    fields[key] = parse_uint(val, key)
-                                except ValueError:
-                                    unresolved.append(f"{key}:{val}")
-                            else:
-                                fields[key] = val
-                        else:
-                            unresolved.append("unsupported:" + key)
-                    if ref.get("final") == "yes":
-                        break
-            yield RouteCandidate(
-                comp, kind, platform, idx, tuple(refs), fields, tuple(external),
-                tuple(conditions), tuple(unresolved), resolved_aff,
-            )
+                                try: fields[key] = parse_uint(val, key)
+                                except ValueError: unresolved.append(f"{key}:{val}")
+                            else: fields[key] = val
+                        else: unresolved.append("unsupported:" + key)
+                    if ref.get("final") == "yes": break
+            yield RouteCandidate(comp, kind, platform, idx, tuple(refs), fields, tuple(external),
+                                 tuple(conditions), tuple(unresolved), resolved_aff)
 
     def select(self, component: str, kind: str, platform: str, processor: str | None = "x86") -> RouteCandidate:
         choices = [r for r in self.candidates(platform) if (r.component, r.kind) == (component, kind)]
         require(bool(choices), f"ProcessXML: unmatched {component}/{kind}/{platform}")
         if len(choices) > 1 and processor:
             exact = [r for r in choices if not r.unresolved and not r.conditions and processor in r.fields.get("CanRunOn", ())]
-            if len(exact) == 1:
-                return exact[0].check(processor)
+            if len(exact) == 1: return exact[0].check(processor)
         require(len(choices) == 1, f"ProcessXML: ambiguous {component}/{kind}/{platform}")
         return choices[0].check(processor)
 
@@ -358,18 +312,12 @@ def _resolve_action(control_type: str, register_type: str, is_discrete: bool) ->
     return "absolute"
 
 
-def parse_gui_registry(
-    pages: list[ET.Element],
-    params: dict[str, Any],
-    components: list[str],
-    domains: dict[str, Any],
-) -> dict[str, Any]:
+def parse_gui_registry(pages: list[ET.Element], params: dict[str, Any], components: list[str], domains: dict[str, Any]) -> dict[str, Any]:
     indexes = {name: i for i, name in enumerate(params)}
     labels: dict[str, str] = {}
     for key, (label, *_) in params.items():
         require(label not in labels and (label not in indexes or key == label), f"ParamXML: ambiguous label {label}")
         labels[label] = key
-
     require(0 < len(pages) <= MAX_PARAMETERS, "GUIXML: invalid page count")
     w = h = max_rows = 0
     controls: list[tuple[int, ET.Element]] = []
@@ -385,22 +333,13 @@ def parse_gui_registry(
         max_rows = max(max_rows, len(rows))
         controls.extend((page_idx, node) for node in rows)
 
-    all_set = set(components)
-    views: list[dict[str, Any]] = []
-    primary: dict[str, tuple[int, int, int, int]] = {}
-    names: set[str] = set()
-    visible = []
-
+    all_set, views, primary, names, visible = set(components), [], {}, set(), []
     for index, (page_idx, node) in enumerate(controls):
-        if views and views[-1]["page"] != page_idx:
-            visible.clear()
+        if views and views[-1]["page"] != page_idx: visible.clear()
         name = node.get("Name", "")
         where = f"GUIXML/{1000 + page_idx}.xml control {index} ({name})"
-        require(
-            node.tag == "cCONTROLLER" and bool(re.fullmatch(r"[A-Za-z0-9_ ./-]{1,63}", name))
-            and name.strip() == name and name not in names,
-            f"{where}: invalid or duplicate control name",
-        )
+        require(node.tag == "cCONTROLLER" and bool(re.fullmatch(r"[A-Za-z0-9_ ./-]{1,63}", name))
+                and name.strip() == name and name not in names, f"{where}: invalid or duplicate control name")
         names.add(name)
         raw_sc = node.get("SubComp", "").strip()
         active_comps = all_set
@@ -415,24 +354,18 @@ def parse_gui_registry(
         ctype, direction = kind.get("Type", ""), (dir_node.text or "").strip()
         require(direction in CONTROL_DIRECTIONS.get(ctype, ()), f"{where}: unsupported control/direction")
         is_dual = len(bindings) == 2
-        if ctype in STRICT_DUAL_AXIS:
-            require(is_dual, f"{where}: Marker requires 2 bindings")
-        elif ctype in OPTIONAL_DUAL_AXIS and direction == "omni":
-            require(len(bindings) in (1, 2), f"{where}: expected 1 or 2 bindings")
-        else:
-            require(len(bindings) == 1, f"{where}: expected 1 binding")
+        if ctype in STRICT_DUAL_AXIS: require(is_dual, f"{where}: Marker requires 2 bindings")
+        elif ctype in OPTIONAL_DUAL_AXIS and direction == "omni": require(len(bindings) in (1, 2), f"{where}: expected 1 or 2 bindings")
+        else: require(len(bindings) == 1, f"{where}: expected 1 binding")
 
-        allowed_regs = _allowed_registers(ctype, direction)
-        axes: dict[str, str] = {}
+        allowed_regs, axes = _allowed_registers(ctype, direction), {}
         for b in bindings:
             key, rtxt = b.get("Name", ""), b.findtext("RegisterType")
             require(key in indexes and rtxt in allowed_regs, f"{where}: invalid Param binding")
             if rtxt != "None":
                 is_disc = bool(domains[key]["choices"])
-                if ctype in STRICT_DISCRETE_CLASSES:
-                    require(is_disc, f"{where}: discrete control bound to continuous parameter")
-                elif ctype in STRICT_CONTINUOUS_CLASSES:
-                    require(not is_disc, f"{where}: continuous control bound to toggle parameter")
+                if ctype in STRICT_DISCRETE_CLASSES: require(is_disc, f"{where}: discrete control bound to continuous parameter")
+                elif ctype in STRICT_CONTINUOUS_CLASSES: require(not is_disc, f"{where}: continuous control bound to toggle parameter")
             require(rtxt not in axes and key not in axes.values(), f"{where}: duplicate axis")
             axes[rtxt] = key
 
@@ -446,33 +379,28 @@ def parse_gui_registry(
                 require(x > oright + 10 or ol > x + width + 10 or y >= ob or ot >= y + height, f"{where}: overlaps {other}")
         visible.append((name, active_comps, rect))
         if action_reg != "None":
-            for tgt in axes.values():
-                primary.setdefault(tgt, rect)
-        views.append(dict(
-            name=name, parameter=key, page=page_idx, index=indexes[key], rect=rect,
-            type=ctype, style=CONTROL_STYLES[ctype],
-            action=_resolve_action(ctype, action_reg, bool(domains[key]["choices"])),
-            register=action_reg, axes=axes,
-            vertical=indexes[axes["MouseVertical"]] if is_dual else -1,
-            subcomps=[] if active_comps == all_set else sorted(active_comps),
-        ))
+            for tgt in axes.values(): primary.setdefault(tgt, rect)
+        views.append(dict(name=name, parameter=key, page=page_idx, index=indexes[key], rect=rect,
+                          type=ctype, style=CONTROL_STYLES[ctype],
+                          action=_resolve_action(ctype, action_reg, bool(domains[key]["choices"])),
+                          register=action_reg, axes=axes,
+                          vertical=indexes[axes["MouseVertical"]] if is_dual else -1,
+                          subcomps=[] if active_comps == all_set else sorted(active_comps)))
 
     require(primary.keys() == params.keys(), f"GUIXML: missing parameter bindings {sorted(params.keys() - primary.keys())}")
     return dict(width=w, height=h, rects=primary, views=views, pages=len(pages), visible_capacity=max_rows)
 
 
 def emit_registry_inc(model: dict[str, Any]) -> str:
-    lines = ["// Generated pure data tables for LV1 control registry."]
-    lines.append("struct PresetSet {const char *const *ids; unsigned count;};")
+    lines = ["// Generated pure data tables for LV1 control registry.", "struct PresetSet {const char *const *ids; unsigned count;};"]
     groups = dict.fromkeys(map(tuple, model["preset_sources"].values()))
     sets = {names: f"presetIds{i}" for i, names in enumerate(groups)}
     for names, ident in sets.items():
         lines.append(f"inline constexpr const char *{ident}[]={{" + ",".join(map(json.dumps, names)) + "};")
     lines.append("inline constexpr PresetSet presetSources(unsigned component){switch(component){")
     for dest, names in model["preset_sources"].items():
-        ident = sets[tuple(names)]
         code = int.from_bytes(dest.encode("ascii"), "big")
-        lines.append(f"case 0x{code:x}u:return {{{ident},{len(names)}u}};")
+        lines.append(f"case 0x{code:x}u:return {{{sets[tuple(names)]},{len(names)}u}};")
     lines.append("default:return {nullptr,0};}}")
     for key, dom in model["domains"].items():
         if dom["captions"]:
@@ -482,13 +410,10 @@ def emit_registry_inc(model: dict[str, Any]) -> str:
         names_ref = f"names_{key}" if dom["captions"] else "nullptr"
         ignore = "true" if dom.get("ignore_on_preset_load") else "false"
         mask = sum(1 << (g - 1) for g in dom.get("link_groups", ()) if 1 <= g <= 32)
-        lines.append(
-            f"    {{{json.dumps(key)},Scale::{dom['scale']},{dom['choices']},{json.dumps(dom['reset'])},"
-            f"{names_ref},{dom['precision']},{ignore},0x{mask:x}u}},"
-        )
-    lines.append("};")
-    lines.append("enum class ControlStyle : unsigned char {" + ",".join(CONTROL_STYLE_ORDER) + "};")
-    lines.append("struct ViewFilter {const unsigned *components; unsigned count;};")
+        lines.append(f"    {{{json.dumps(key)},Scale::{dom['scale']},{dom['choices']},{json.dumps(dom['reset'])},"
+                     f"{names_ref},{dom['precision']},{ignore},0x{mask:x}u}},")
+    lines += ["};", "enum class ControlStyle : unsigned char {" + ",".join(CONTROL_STYLE_ORDER) + "};",
+              "struct ViewFilter {const unsigned *components; unsigned count;};"]
     subcomp_sets: dict[tuple[str, ...], str] = {}
     bindings, styles, filters = [], [], []
     counts = [0] * model["pages"]
@@ -498,24 +423,20 @@ def emit_registry_inc(model: dict[str, Any]) -> str:
         if sc and sc not in subcomp_sets:
             ident = f"viewSubComps{len(subcomp_sets)}"
             subcomp_sets[sc] = ident
-            codes = ",".join(f"0x{int.from_bytes(c.encode('ascii'), 'big'):x}u" for c in sc)
-            lines.append(f"inline constexpr unsigned {ident}[]={{{codes}}};")
-        rect = ",".join(map(str, v["rect"]))
-        ro = "true" if v["register"] == "None" else "false"
+            lines.append(f"inline constexpr unsigned {ident}[]={{" + ",".join(f"0x{int.from_bytes(c.encode('ascii'), 'big'):x}u" for c in sc) + "};")
+        rect, ro = ",".join(map(str, v["rect"])), ("true" if v["register"] == "None" else "false")
         bindings.append(f"    {{{json.dumps(v['name'])},{v['index']},{v['vertical']},{v['page']},{{{rect}}},{ro},Action::{v['action']}}},")
         styles.append(f"    ControlStyle::{v['style']},")
         filters.append(f"    {{{subcomp_sets.get(sc, 'nullptr')},{len(sc)}u}},")
     for table, rows in (("Binding views", bindings), ("ControlStyle viewStyles", styles), ("ViewFilter viewFilters", filters)):
         lines.extend([f"inline constexpr {table}[]={{", *rows, "};"])
-    offsets = accumulate(counts, initial=0)
     lines += [
         f"inline constexpr int pages={model['pages']};",
-        "inline constexpr unsigned offsets[]={" + ",".join(map(str, offsets)) + "};",
+        "inline constexpr unsigned offsets[]={" + ",".join(map(str, accumulate(counts, initial=0))) + "};",
         "static_assert(offsets[pages]==std::size(views) && std::size(viewStyles)==std::size(views) && std::size(viewFilters)==std::size(views) && std::size(parameters)<=SFWP_PARAMS);",
         "inline constexpr bool viewVisibleForComponent(unsigned row,unsigned component) noexcept {",
         "    if(row>=std::size(viewFilters))return false;",
-        "    const auto &f=viewFilters[row];",
-        "    if(!f.count || !f.components || !component)return true;",
+        "    const auto &f=viewFilters[row]; if(!f.count || !f.components || !component)return true;",
         "    for(unsigned k=0;k<f.count;++k)if(f.components[k]==component)return true;",
         "    return false;}",
         "inline constexpr ControlStyle viewStyleFor(int param,int vert,const SfRect &rect,unsigned component=0u) noexcept {",
@@ -528,7 +449,6 @@ def emit_registry_inc(model: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-# Canonical Waves V17 default resources synthesized when omitted from plugin source.
 DEFAULT_RESOURCES: dict[str, bytes] = {
     "ProcessXML/1000.xml": (
         "<?xml version='1.0' encoding='utf-8'?>\n<ComponentDefinitions>\n  <SubComponent>\n"
@@ -537,24 +457,18 @@ DEFAULT_RESOURCES: dict[str, bytes] = {
         "      <ProcessCodeDescriptionID OS=\"Linux\">sf_x86</ProcessCodeDescriptionID>\n    </ProcessCodeMatch>\n"
         "  </SubComponent>\n  <ProcessCodeDescription ID=\"sf_x86\">\n    <resID>ResBase</resID>\n"
         "    <ProcessorFamily>x86</ProcessorFamily>\n    <CanRunOn>\n      <ProcessorSpecific>Anyx86</ProcessorSpecific>\n"
-        "    </CanRunOn>\n  </ProcessCodeDescription>\n</ComponentDefinitions>\n"
-    ).encode("utf-8"),
+        "    </CanRunOn>\n  </ProcessCodeDescription>\n</ComponentDefinitions>\n").encode("utf-8"),
     "DAEFlags/1000.xml": (
         "<?xml version='1.0' encoding='utf-8'?>\n<DAEFlags>\n  <SubComponent>\n"
-        "    <DAECategory>ePlugInCategory_Effect</DAECategory>\n  </SubComponent>\n</DAEFlags>\n"
-    ).encode("utf-8"),
+        "    <DAECategory>ePlugInCategory_Effect</DAECategory>\n  </SubComponent>\n</DAEFlags>\n").encode("utf-8"),
     "resource_config.yaml": (
         "Extensions:\n    Affiliations: .txt\n    PNG_: .png\n    InfoXML: .xml\n    AlgXML: .xml\n"
         "    ParamXML: .xml\n    ProcessXML: .xml\n    DAEFlags: .xml\n    GUIXML: .xml\n    Presets: .xml\n"
-        "Redirection:\n    InfoXML/1000.xml: ../../Info.xml\n"
-    ).encode("utf-8"),
+        "Redirection:\n    InfoXML/1000.xml: ../../Info.xml\n").encode("utf-8"),
     "extensions.txt": (
         "Affiliations .txt\nAlgXML .xml\nDAEFlags .xml\nGUIXML .xml\nParamXML .xml\n"
-        "PNG_ .png\nPresets .xml\nProcessXML .xml\nInfoXML .xml\n"
-    ).encode("utf-8"),
+        "PNG_ .png\nPresets .xml\nProcessXML .xml\nInfoXML .xml\n").encode("utf-8"),
 }
-
-# Registration order is preserved in both sidecars. First extension is the mixed-folder default.
 _EXTENSIONS = {
     "PageTable": (".xml",), "ToolbarXML": (".xml",), "AnimationXML": (".xml", ".json"),
     "ScanFilter": (".xml", ".yaml", ".txt"), "MVS3": (".xml", ".json"), "Crsr": (".cur",),
@@ -569,25 +483,20 @@ def registration(resources: Path) -> tuple[dict[str, Any], dict[str, bytes]]:
     cfg = yaml.load(cfg_raw.decode("utf-8-sig"), Loader=UniqueMap)
     additions: dict[str, bytes] = {rel: data for rel, data in DEFAULT_RESOURCES.items()
                                    if "/" in rel and not (resources / rel).is_file()}
-    ext = cfg["Extensions"]
-    original = ext.copy()
+    ext, original = cfg["Extensions"], cfg["Extensions"].copy()
     ext_raw = original_raw = DEFAULT_RESOURCES[ext_path.name] if ext_missing else ext_path.read_bytes()
     rows = [ln.split() for ln in ext_raw.decode("utf-8-sig").splitlines()]
     for folder, allowed in _EXTENSIONS.items():
         path = resources / folder
-        if not path.exists():
-            continue
+        if not path.exists(): continue
         default = allowed[0]
         if len(allowed) > 1:
             suffixes = {p.suffix.lower() for p in path.iterdir() if p.is_file()}
             if folder == "Skin" and ".xml" not in suffixes:
-                if suffixes != {".json"}:
-                    continue
+                if suffixes != {".json"}: continue
                 allowed = (".json",)
-            if folder == "PNG_2" and suffixes and ".png" not in suffixes:
-                default = ".webp"
-            elif len(suffixes) == 1 and suffixes.issubset(allowed):
-                default, = suffixes
+            if folder == "PNG_2" and suffixes and ".png" not in suffixes: default = ".webp"
+            elif len(suffixes) == 1 and suffixes.issubset(allowed): default, = suffixes
         chosen = ext.setdefault(folder, default)
         require(chosen in allowed, f"{folder}: conflicting resource_config.yaml")
         matched = [r for r in rows if r and r[0] == folder]
@@ -595,24 +504,18 @@ def registration(resources: Path) -> tuple[dict[str, Any], dict[str, bytes]]:
             ext_raw += (b"\n" if ext_raw and not ext_raw.endswith(b"\n") else b"") + f"{folder} {chosen}\n".encode("ascii")
         else:
             require(matched == [[folder, chosen]], f"{folder}: conflicting extensions.txt")
-    if ext != original:
-        additions[cfg_path.name] = yaml.safe_dump(cfg, sort_keys=False).encode("utf-8")
-    elif cfg_missing:
-        additions[cfg_path.name] = cfg_raw
-    if ext_raw != original_raw or ext_missing:
-        additions[ext_path.name] = ext_raw
+    if ext != original: additions[cfg_path.name] = yaml.safe_dump(cfg, sort_keys=False).encode("utf-8")
+    elif cfg_missing: additions[cfg_path.name] = cfg_raw
+    if ext_raw != original_raw or ext_missing: additions[ext_path.name] = ext_raw
     return cfg, additions
 
 
 def validate_v17_resources(contents: Path) -> dict[str, Any]:
-    resources = contents / "Resources"
-    tier2: list[dict[str, Any]] = []
-    toolbar = None
+    resources, tier2, toolbar = contents / "Resources", [], None
     tb = resources / "ToolbarXML/1001.xml"
     if tb.is_file():
         raw = tb.read_bytes()
         toolbar = {"resource": 1001, "root": _parse_xml(raw, tb.name).tag, "sha256": sha256_bytes(raw)}
-
     for folder, exts in (("PNG_2", {".png", ".webp"}), ("Skin", SKIN_EXTENSIONS), ("WindowIcon", {"", ".ico", ".png", ".icns"}), ("Crsr", {".cur"})):
         d = resources / folder
         if not d.is_dir(): continue
@@ -624,7 +527,6 @@ def validate_v17_resources(contents: Path) -> dict[str, Any]:
             fmt = "png" if raw[:8] == PNG_MAGIC else "ico" if raw[:4] == ICO_MAGIC else "cur" if raw[:4] == CUR_MAGIC else (f.suffix.lower().lstrip(".") or "raw")
             is_2x = folder == "PNG_2" or "_2x" in f.stem.lower() or "@2x" in f.stem.lower()
             tier2.append(dict(name=rel, source="Resources/" + rel, format=fmt, scale=2 if is_2x else 1, sha256=sha256_bytes(raw)))
-
     for arc_name in ("PNG_.zip", "Webp.zip"):
         for cand in (contents / arc_name, resources / arc_name):
             if not cand.is_file(): continue
@@ -636,7 +538,6 @@ def validate_v17_resources(contents: Path) -> dict[str, Any]:
                     tier2.append(dict(name=info.filename, source=cand.relative_to(contents).as_posix(),
                                       format=px.suffix.lower().lstrip("."), scale=2 if "PNG_2" in px.parts else 1,
                                       sha256=sha256_bytes(zf.read(info))))
-
     by_name = {}
     for item in sorted(tier2, key=lambda x: (x["name"], x["source"])):
         by_name.setdefault(item["name"], item)
@@ -645,14 +546,13 @@ def validate_v17_resources(contents: Path) -> dict[str, Any]:
 
 def parse_page_tables(resources: Path, components: list[str], panel: dict[str, Any]) -> dict[str, Any]:
     folder = resources / "PageTable"
-    if not folder.is_dir():
-        return {}
+    if not folder.is_dir(): return {}
     files = {p.name for p in folder.iterdir() if p.is_file()}
     require(bool(files) and files <= {"1000.xml", "1001.xml", "3950.xml"}, f"PageTable: unexpected files {sorted(files)}")
     result: dict[str, Any] = {}
     for name in sorted(files):
         raw = (folder / name).read_bytes()
-        require(raw, f"PageTable/{name}: invalid XML")
+        require(bool(raw), f"PageTable/{name}: invalid XML")
         _parse_xml(raw, f"PageTable/{name}")
         result[Path(name).stem] = {"sha256": sha256_bytes(raw), "bytes": len(raw)}
     return result
@@ -660,28 +560,17 @@ def parse_page_tables(resources: Path, components: list[str], panel: dict[str, A
 
 def emit_tier2_assets_inc(assets: list[dict[str, Any]]) -> str:
     q = json.dumps
-    rows = [f"    {{{q(a['name'])},{q(a['source'])},{q(a['format'])},{int(a['scale'])}u}}" for a in assets]
-    body = ",\n".join(rows) if rows else '    {"","","",0u}'
+    body = ",\n".join(f"    {{{q(a['name'])},{q(a['source'])},{q(a['format'])},{int(a['scale'])}u}}" for a in assets) or '    {"","","",0u}'
     return (
-        "#pragma once\n"
-        "#ifndef SFWP_TIER2_ASSETS\n#define SFWP_TIER2_ASSETS 1\n#endif\n"
-        "namespace sfproject {\n"
-        "struct Tier2Asset { const char *name; const char *source; const char *format; unsigned scale; };\n"
-        f"inline constexpr unsigned tier2AssetCount={len(assets)}u;\n"
-        f"inline constexpr Tier2Asset tier2Assets[]={{\n{body}\n}};\n"
-        "inline bool hasTier2Asset(const char *name) noexcept {\n"
-        "    if(!name || !*name)return false;\n"
-        "    for(unsigned i=0;i<tier2AssetCount;++i){\n"
-        "        const char *a=tier2Assets[i].name,*b=name;\n"
-        "        while(*a && *a==*b){++a;++b;}\n"
-        "        if(*a=='\\0' && *b=='\\0')return true;\n"
-        "    }\n"
-        "    return false;\n"
-        "}\n}\n"
+        "#pragma once\n#ifndef SFWP_TIER2_ASSETS\n#define SFWP_TIER2_ASSETS 1\n#endif\n"
+        "namespace sfproject {\nstruct Tier2Asset { const char *name; const char *source; const char *format; unsigned scale; };\n"
+        f"inline constexpr unsigned tier2AssetCount={len(assets)}u;\ninline constexpr Tier2Asset tier2Assets[]={{\n{body}\n}};\n"
+        "inline bool hasTier2Asset(const char *name) noexcept {\n    if(!name || !*name)return false;\n"
+        "    for(unsigned i=0;i<tier2AssetCount;++i){\n        const char *a=tier2Assets[i].name,*b=name;\n"
+        "        while(*a && *a==*b){++a;++b;}\n        if(*a=='\\0' && *b=='\\0')return true;\n    }\n    return false;\n}\n}\n"
     )
 
 
 def emit_sfwp_tier2_assets_inc(assets: list[dict[str, Any]]) -> str:
-    rows = [f"    {json.dumps(a['name'])}" for a in assets]
-    body = ",\n".join(rows) if rows else "    nullptr"
+    body = ",\n".join(f"    {json.dumps(a['name'])}" for a in assets) or "    nullptr"
     return f"inline constexpr const char *kAllowedNamedAssets[]={{\n{body}\n}};\n"

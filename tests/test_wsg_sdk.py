@@ -487,9 +487,9 @@ class TestPureServerWsgSdk(unittest.TestCase):
             for image in images.values():
                 self.assertEqual(image["normalized_khz"], 3_000_000)
                 self.assertGreater(image["host_tsc_khz"], 0)
-                self.assertEqual(len(image["totals"]), 26)
+                self.assertEqual(len(image["totals"]), 37)
                 self.assertFalse(any(image["totals"].values()))
-                self.assertEqual(len(image["routes"]), 8)  # mono/stereo × two formats × two rates
+                self.assertEqual(len(image["routes"]), 12)  # mono/stereo × two formats × three rates (44.1/48/96 kHz)
                 for row in image["routes"]:
                     self.assertEqual(set(row["variable"]), {"1", "7", "8", "31", "32", "64", "193"})
                     for key, n in (("fixed_8", 256), ("variable_all", 7 * 128)):

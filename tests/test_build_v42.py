@@ -27,7 +27,11 @@ class BuildV42(unittest.TestCase):
     def test_undefined_dynamic_symbols_including_weak(self):
         for name in ("XLMC", "XLAV"):
             for symbol in ("pthread_create", "dlopen", "shm_open", "_dl_find_object", "__cxa_throw",
-                           "arc4random", "__isoc23_strtol", "__isoc23_future"):
+                           "arc4random", "__isoc23_strtol", "__isoc23_future",
+                           "aligned_alloc", "posix_memalign", "memalign", "valloc", "pvalloc",
+                           "socket", "connect", "poll", "ppoll", "pselect", "epoll_wait",
+                           "fopen", "clock_nanosleep", "pthread_spin_lock", "pthread_mutex_timedlock",
+                           "sem_timedwait", "fork", "system", "popen", "syscall"):
                 with self.subTest(name=name, symbol=symbol):
                     out = self.elf(f'extern void f(void) __asm__("{symbol}") __attribute__((weak));'
                                    'void Run(void) { if (f) f(); }', name=name)
@@ -132,6 +136,61 @@ class BuildV42(unittest.TestCase):
                         self.assertIn("-fno-exceptions", args)
                         if args[0] == "g++":
                             self.assertIn("-fno-rtti", args)
+
+    def test_pe_aslr_reloc_per_fourcc_image_base_and_lossless_hex_encode(self):
+        import math, shutil, struct
+        b_sq4x_c = int(build._image_base("SQ4X", "control"), 16)
+        b_sq4x_p = int(build._image_base("SQ4X", "processor"), 16)
+        b_dfbx_c = int(build._image_base("DFBX", "control"), 16)
+        self.assertEqual(len({b_sq4x_c, b_sq4x_p, b_dfbx_c}), 3)
+        for base in (b_sq4x_c, b_sq4x_p, b_dfbx_c):
+            self.assertGreaterEqual(base, 0x200000000)
+            self.assertEqual(base & 0xFFFF, 0)
+
+        mingw = shutil.which("x86_64-w64-mingw32-gcc")
+        if mingw:
+            dll = self.root / "probe.dll"
+            subprocess.run([mingw, "-std=c11", "-O2", "-shared", "-static", "-s", *build.MINGW_PE_FLAGS,
+                            f"-Wl,--image-base,{hex(b_sq4x_c)}", "-x", "c", "-", "-x", "none", "-o", str(dll)],
+                           input="__declspec(dllexport) int ProbeFn(int x) { return x + 7; }\n",
+                           text=True, check=True)
+            exps, _ = build.inspect_pe(dll)
+            self.assertEqual(exps, {"ProbeFn"})
+            raw = bytearray(dll.read_bytes())
+            pe_off, = struct.unpack_from("<I", raw, 0x3C)
+            opt_off = pe_off + 24
+            # Clearing DYNAMIC_BASE (0x0040) or zeroing DataDirectory[5] (.reloc) must fail closed.
+            no_aslr = bytearray(raw)
+            dll_chars, = struct.unpack_from("<H", no_aslr, opt_off + 70)
+            struct.pack_into("<H", no_aslr, opt_off + 70, dll_chars & ~0x0040)
+            bad1 = self.root / "no_aslr.dll"
+            bad1.write_bytes(no_aslr)
+            with self.assertRaisesRegex(ValueError, "ASLR"):
+                build.inspect_pe(bad1)
+            no_reloc = bytearray(raw)
+            struct.pack_into("<II", no_reloc, opt_off + 112 + 5 * 8, 0, 0)
+            bad2 = self.root / "no_reloc.dll"
+            bad2.write_bytes(no_reloc)
+            with self.assertRaisesRegex(ValueError, r"\.reloc"):
+                build.inspect_pe(bad2)
+
+        # Lossless IEEE-754 double roundtrip via float.hex() -> probes/encode.cpp std::strtod.
+        (self.root / "parameter_ids.h").write_text("#pragma once\nenum { PARAM_X = 0, PROJECT_PARAMETER_COUNT = 1 };\n")
+        (self.root / "layout.h").write_text(
+            "#pragma once\n#include <stdint.h>\n"
+            "typedef struct { double exact; uint32_t rate, mode; } ProjectCoefficients;\n"
+            "static inline int project_encode(ProjectCoefficients *c, uint32_t fs, const double *v, uint32_t n, int m, int b) {\n"
+            "    if (n != 1) return 0;\n    c->exact = v[0]; c->rate = fs; c->mode = m ? 2u : b ? 1u : 0u; return 1;\n}\n"
+        )
+        enc = self.root / "enc"
+        sdk_root = Path(__file__).resolve().parents[1]
+        subprocess.run(["g++", "-std=c++17", "-O2", f"-I{sdk_root / 'include'}", f"-I{self.root}",
+                        "-DWSG_LINUX_XLMC_EXPERIMENTAL", "-DWSG_FIXTURE_RATE=48000",
+                        str(sdk_root / "wsg_sdk/probes/encode.cpp"), "-lm", "-o", str(enc)], check=True)
+        val = math.pi * 1e-7 + 1.2345678901234567
+        pkt = subprocess.check_output([str(enc), "48000", "0", "0", val.hex()])
+        decoded, = struct.unpack_from("<d", pkt, 0)
+        self.assertEqual(decoded, val)
 
 
 if __name__ == "__main__":
