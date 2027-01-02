@@ -2,6 +2,7 @@
 #ifdef __cplusplus
 #include <climits>
 #include <cstdint>
+#include <type_traits>
 
 namespace wsg {
 // Offsets are sample indices, relative to one window epoch. Input is written
@@ -43,7 +44,7 @@ struct Stage {
 template<unsigned Hop = 256, unsigned Quantum = 8>
 struct WindowStepper {
     static_assert(Hop && Quantum && Hop % Quantum == 0);
-    unsigned phase = 0;
+    unsigned phase;
     unsigned normalized_phase() const noexcept { return phase < Hop ? phase : (phase % Hop); }
     unsigned credit() const noexcept { return normalized_phase() % Quantum; }
     unsigned tick() noexcept {
@@ -82,6 +83,8 @@ struct WindowStepper {
         }
     }
 };
+static_assert(std::is_trivial<WindowStepper<>>::value && std::is_standard_layout<WindowStepper<>>::value,
+              "WindowStepper must remain trivial POD for SFWP_BLOCK_EFFECT States");
 } // namespace wsg
 #else
 #include <stdint.h>

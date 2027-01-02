@@ -158,8 +158,9 @@ static void test_window() {
     }
     CHECK(blocks.phase == 10 && blocks.credit() == 0);
 
-    // Default zero-init + advance_quanta across irregular 1..255 block jumps.
-    wsg::WindowStepper<256, 8> qstepper;
+    // Trivial zero-init POD + advance_quanta across irregular 1..255 block jumps.
+    static_assert(std::is_trivial<wsg::WindowStepper<256, 8>>::value, "WindowStepper must be trivial");
+    wsg::WindowStepper<256, 8> qstepper{};
     CHECK(qstepper.phase == 0);
     using QStage = wsg::Stage<0, 256, 32, 8>;
     static_assert(QStage::aligned_to(8));
