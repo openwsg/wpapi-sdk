@@ -1,12 +1,15 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <malloc.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <semaphore.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -14,10 +17,12 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/mman.h>
+#include <sys/select.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
-/* Counter ABI: same order as admit.RT_HOOK_NAMES. libstdc++ is optional. */
+/* Counter ABI: same order as admit.RT_HOOK_NAMES (37 hooks). libstdc++ is optional. */
 #define LIBC_HOOKS(X) \
     X(malloc) X(calloc) X(realloc) X(free) OTHER_HOOKS(X)
 #define OTHER_HOOKS(X) \
@@ -25,7 +30,10 @@
     X(pthread_rwlock_rdlock) X(pthread_rwlock_wrlock) X(pthread_cond_wait) \
     X(pthread_cond_timedwait) X(sem_wait) X(sched_yield) \
     X(open) X(openat) X(fopen) X(read) X(write) X(poll) X(epoll_wait) \
-    X(socket) X(connect) X(mmap) X(munmap) X(sleep) X(usleep) X(nanosleep)
+    X(socket) X(connect) X(mmap) X(munmap) X(sleep) X(usleep) X(nanosleep) \
+    X(aligned_alloc) X(posix_memalign) X(memalign) X(valloc) X(pvalloc) \
+    X(clock_nanosleep) X(pthread_spin_lock) X(pthread_mutex_timedlock) \
+    X(sem_timedwait) X(pselect) X(ppoll)
 #define SLOT(name) IDX_##name,
 enum { LIBC_HOOKS(SLOT) IDX_THROW, IDX_COUNT, PHASE_COUNT = 5 };
 #undef SLOT
@@ -53,7 +61,7 @@ static inline void record_if_armed(int idx) {
 
 #include "rt_timer.h"
 
-/* On the glibc replay host, use libc directly for the four allocator hooks:
+/* On the glibc replay host, use libc directly for the four core allocator hooks:
  * dlsym itself may allocate even before our constructor runs. */
 #define ALLOC(ret, name, params, args) \
     extern ret __libc_##name params; \
@@ -124,6 +132,23 @@ FORWARD(int, munmap, (void *addr, size_t n), (addr, n))
 FORWARD(unsigned, sleep, (unsigned secs), (secs))
 FORWARD(int, usleep, (useconds_t us), (us))
 FORWARD(int, nanosleep, (const struct timespec *req, struct timespec *rem), (req, rem))
+FORWARD(void *, aligned_alloc, (size_t alignment, size_t n), (alignment, n))
+FORWARD(int, posix_memalign, (void **memptr, size_t alignment, size_t n), (memptr, alignment, n))
+FORWARD(void *, memalign, (size_t alignment, size_t n), (alignment, n))
+FORWARD(void *, valloc, (size_t n), (n))
+FORWARD(void *, pvalloc, (size_t n), (n))
+FORWARD(int, clock_nanosleep,
+        (clockid_t clk, int flags, const struct timespec *req, struct timespec *rem),
+        (clk, flags, req, rem))
+FORWARD(int, pthread_spin_lock, (pthread_spinlock_t *lock), (lock))
+FORWARD(int, pthread_mutex_timedlock, (pthread_mutex_t *m, const struct timespec *t), (m, t))
+FORWARD(int, sem_timedwait, (sem_t *s, const struct timespec *t), (s, t))
+FORWARD(int, pselect,
+        (int nfds, fd_set *r, fd_set *w, fd_set *e, const struct timespec *t, const sigset_t *m),
+        (nfds, r, w, e, t, m))
+FORWARD(int, ppoll,
+        (struct pollfd *fds, nfds_t n, const struct timespec *t, const sigset_t *m),
+        (fds, n, t, m))
 
 /* The C++ runtime may arrive with an RTLD_LOCAL plugin after Python startup. */
 _Noreturn void __cxa_throw(void *ex, void *type, void (*destroy)(void *)) {

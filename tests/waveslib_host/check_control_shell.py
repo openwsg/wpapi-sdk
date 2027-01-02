@@ -146,8 +146,17 @@ def verify_control_shell(candidate: Path, *, require_waveslib: bool = False) -> 
             wp_idle.argtypes, wp_idle.restype = [P], I
             wp_api3 = ctrl_lib.WP_PluginAPI3
             wp_api3.argtypes, wp_api3.restype = [C.POINTER(Wp17Api3Call)], I
+            wp_get_chunk = ctrl_lib.WP_GetChunk
+            wp_get_chunk.argtypes, wp_get_chunk.restype = [P, U, P, B], I
+            wp_set_chunk = ctrl_lib.WP_SetChunk
+            wp_set_chunk.argtypes, wp_set_chunk.restype = [P, U, P], I
+            wp_set_val = ctrl_lib.WP_SetControllerValue
+            wp_set_val.argtypes, wp_set_val.restype = [P, I, C.c_double], I
             wp_delete = ctrl_lib.WP_DeleteInstance
             wp_delete.argtypes, wp_delete.restype = [P], I
+            mem_ptr = host.fn("?GetPtr@WCStConstMemObj@Utils@$@@QEBAPEAXXZ", P, P)
+            mem_len = host.fn("?GetPtrSize@WCStConstMemObj@Utils@$@@QEBA_KXZ", Q, P)
+            mem_assign = host.fn("?Assign@WCStMemObj@Utils@$@@QEAAHPEBD_K@Z", I, P, S, Q)
             folder_utf8 = str(bundle_dir.resolve()).encode("utf-8")
             read_fn = host.fn("?ReadProcCodeDescForComponent@CProcessCodeManager@$@@QEAAHAEAUWavesComponentInfo@2@AEAVWCResContainerUser@RM@2@@Z", I, P, P, P)
             sel_fn = host.fn("?FindWeakestProcessor@CProcessCodeManager@$@@QEAA_NAEAUSProcessorSpec@2@@Z", B, P, P)
@@ -173,6 +182,20 @@ def verify_control_shell(candidate: Path, *, require_waveslib: bool = False) -> 
                         try:
                             require(wp_init(cinfo) == 0, f"WP_InitInstanceData failed for {rt['component']}/{rt['kind']}")
                             require(wp_idle(cinfo) == 0, f"WP_DoIdleAlg failed for {rt['component']}/{rt['kind']}")
+                            require(wp_set_val(cinfo, 0, C.c_double(500.0)) == 0, "Offline WP_SetControllerValue failed")
+                            xpst_tag = _fourcc("XPst")
+                            with host.obj("WCStMemObj@Utils@$") as mem:
+                                require(wp_get_chunk(cinfo, xpst_tag, mem, True) == 0, "WP_GetChunk(XPst) failed")
+                                xml = C.string_at(mem_ptr(mem), mem_len(mem))
+                                require(b"<OpenWSGParameterSchema>" in xml and wp_set_chunk(cinfo, xpst_tag, mem) == 0,
+                                        "WP_SetChunk(XPst) roundtrip failed")
+                                s_open = b"<OpenWSGParameterSchema>"
+                                pos = xml.find(s_open) + len(s_open)
+                                bad_digit = b"b" if xml[pos:pos + 1] == b"a" else b"a"
+                                stale_xml = xml[:pos] + bad_digit * 64 + xml[pos + 64:]
+                                require(mem_assign(mem, stale_xml, len(stale_xml)) == 0, "WCStMemObj::Assign failed")
+                                require(wp_set_chunk(cinfo, xpst_tag, mem) == -4,
+                                        "Outdated XPst parameter schema was not rejected with SF_FORMAT (-4)")
                             for offset, req_obj in enumerate((
                                 {"jsonrpc": "2.0", "id": 1, "method": "SetBypass", "params": {"bypass": True}},
                                 {"jsonrpc": "2.0", "id": 2, "method": "SetMute", "params": {"mute": False}},

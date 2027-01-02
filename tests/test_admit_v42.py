@@ -142,6 +142,91 @@ class TestAdmissionReplay(unittest.TestCase):
             with self.subTest(limits=bad), self.assertRaisesRegex(ValueError, "cycle limits"):
                 self.replay(limits=bad)
 
+    def test_multirate_44100_to_192000_variable_blocks_and_external_req(self):
+        with tempfile.TemporaryDirectory(prefix="wsg-gate6-ext-") as td:
+            work = Path(td)
+            bundle = work / "Ext.bundle"
+            elf = bundle / "Contents/Linux64/XLMC"
+            elf.parent.mkdir(parents=True)
+            src = """
+            #define _POSIX_C_SOURCE 200809L
+            #include <sched.h>
+            #include <stdint.h>
+            #include <string.h>
+            #include "native/wsg_process.h"
+            WSG_PUBLIC WsgLinuxAuxiliary RunExt_Alloc;
+            WSG_PUBLIC WsgLinuxAuxiliary RunExt_Dealloc;
+            WSG_PUBLIC WsgProcess RunExt;
+            void RunExt_Alloc(char *coef, char *st, WsgExternal *ext) {
+                (void)coef;
+                if (st && ext) {
+                    void **slots = (void **)ext;
+                    if (slots[0]) ((uint32_t *)slots[0])[0] = 0x55aa1234u;
+                    ((uint32_t *)st)[0] = 1u;
+                }
+            }
+            void RunExt_Dealloc(char *coef, char *st, WsgExternal *ext) {
+                (void)coef; (void)st; (void)ext;
+            }
+            void RunExt(const WsgAudioBuffer *in, int64_t ni, int64_t frames, WsgAudioBuffer *out,
+                        int64_t no, WsgLinuxEnvironment *env, const char *coefs, char *states,
+                        WsgExternal *ext, const WsgLinuxTime *tm) {
+                (void)in; (void)ni; (void)no; (void)env; (void)states; (void)tm;
+                uint32_t word = 0;
+                memcpy(&word, coefs, sizeof word);
+                unsigned rate = word & 0xffffffu, fault = word >> 24;
+                memset(out[0].data, 0, (size_t)frames * sizeof(float));
+                if (!rate) return;
+                void **slots = (void **)ext;
+                if (!slots || !slots[0] || ((uint32_t *)slots[0])[0] != 0x55aa1234u) {
+                    float nan = __builtin_nanf("");
+                    memcpy(out[0].data, &nan, sizeof nan);
+                    return;
+                }
+                if (fault == 'V' && frames == 4) sched_yield();
+                if (fault == 'O' && frames == 64) memset((char *)slots[0] + 64, 0x77, 16);
+            }
+            """
+            subprocess.run([os.getenv("WSG_LINUX_CC", "gcc"), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                            "-DWSG_LINUX_XLMC_EXPERIMENTAL", "-I", ROOT / "include", "-shared", "-fPIC",
+                            "-Wl,-Bsymbolic", "-x", "c", "-", "-x", "none", "-o", elf],
+                           cwd=work, text=True, input=src, check=True)
+
+            def run_ext(fault="-"):
+                pkt = lambda fs, f: struct.pack("<I", fs | (ord(f) << 24)).hex()
+                packets = {"0": {"default": pkt(0, "-")}}
+                for fs in (44100, 48000, 96000, 192000):
+                    packets[str(fs)] = {k: pkt(fs, fault if k == "default" else "-")
+                                        for k in ("default", "tuned", "stress", "active", "mute", "bypass")}
+                fx = work / "fixtures"
+                fx.mkdir(exist_ok=True)
+                doc = {"sample_rate": 44100, "replay_packets": packets}
+                doc["fixtures_sha256"] = canonical_sha256(doc)
+                (fx / "fixtures_manifest.json").write_text(json.dumps(doc))
+                for k, v in packets["44100"].items():
+                    (fx / f"EXTM_nsPI_{k}.bin").write_bytes(bytes.fromhex(v))
+                (work / "contract").mkdir(exist_ok=True)
+                (work / "contract/contract.json").write_text(json.dumps(dict(min_sample_rate=44100, mode="direct")))
+                rt = dict(os="Linux", kind="nsPI", component="EXTM", entry="RunExt", num_inputs=1, num_outputs=1,
+                          states=4, coefs=1, max_sample_rate=192000,
+                          external=[dict(space="EMEM", size=16, access=1, cyclic=False)])
+                return _compile_and_run_linux_replay(work, bundle, {"routes": [rt]}, fx)
+
+            ok = run_ext("-")
+            self.assertEqual(ok["status"], "passed", ok["summary"])
+            rows = ok["evidence"]["images"]["XLMC_rt_audit"]["routes"]
+            self.assertCountEqual([r["sample_rate"] for r in rows], [44100, 44100, 48000, 48000, 96000, 96000, 192000, 192000])
+            for r in rows:
+                self.assertEqual(set(r["variable_blocks"]), {"1", "4", "8", "32", "64"})
+
+            bad_var = run_ext("V")
+            self.assertEqual(bad_var["status"], "failed")
+            self.assertIn("sched_yield", bad_var["summary"])
+
+            bad_ovf = run_ext("O")
+            self.assertEqual(bad_ovf["status"], "failed")
+            self.assertIn("ExternalReq[0] buffer overflow", bad_ovf["summary"])
+
 
 if __name__ == "__main__":
     unittest.main()

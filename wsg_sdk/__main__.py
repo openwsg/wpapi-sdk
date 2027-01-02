@@ -14,19 +14,16 @@ from .pack import pack_plugin_release
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python3 -O -B -m wsg_sdk", description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
-
     p_b = sub.add_parser("build", help="Build Linux DSP + Win64 LV1 control shell on Linux in one command")
     p_b.add_argument("repo", nargs="?", type=Path, default=Path("."))
     p_b.add_argument("--out", type=Path, default=Path("build/release"))
     p_b.add_argument("--profile", default="release")
-    p_b.add_argument("--waveslib", help="Registered X.Y.Z target >= Info.xml baseline (default: 17.1.42 for reference plugins)")
+    p_b.add_argument("--waveslib", help="Registered X.Y.Z target >= Info.xml baseline")
     p_b.add_argument("--pack-zip", action="store_true")
-
     p_p = sub.add_parser("pack", help="Pack deterministic source-free release ZIP from a sealed release build")
     p_p.add_argument("repo", nargs="?", type=Path, default=Path("."))
     p_p.add_argument("--release-dir", type=Path, default=Path("build/release"))
     p_p.add_argument("--allow-dirty", action="store_true")
-
     p_a = sub.add_parser("admit", help="Independently verify a release candidate ZIP")
     p_a.add_argument("candidate", type=Path)
     p_a.add_argument("--provenance", type=Path, required=True)
@@ -44,23 +41,18 @@ def main(argv: list[str] | None = None) -> int:
         parser.add_argument("--strict-glibc", action="store_const", const=(2, 14), help="Require GLIBC <= 2.14")
     for key, default in CYCLE_LIMITS.items():
         p_a.add_argument("--" + key.replace("_", "-"), type=int, default=None, help=f"3 GHz cycle limit (default {default})")
-
     p_bench = sub.add_parser("bench", help="Measure fixed and variable block cycles normalized to 3.0 GHz")
     p_bench.add_argument("bundle_or_zip", type=Path)
-
     p_h = sub.add_parser("hygiene", help="Run zero-assert, LF, Pure Server no-WIN32-DSP, and manifest checks")
     p_h.add_argument("--repo", type=Path, default=Path("."))
     p_h.add_argument("--tracked-only", action="store_true")
-
     p_l = sub.add_parser("locate", help="Verify WPAPI SDK path and optional sdk_lock.json")
     p_l.add_argument("--sdk", type=Path, default=None)
     p_l.add_argument("--lock", type=Path, default=None)
-
     p_w = sub.add_parser("_rt-worker")
     p_w.add_argument("config", type=Path)
 
     args = ap.parse_args(argv)
-
     if args.cmd == "_rt-worker":
         print(json.dumps(run_linux_rt_worker(args.config)))
         return 0
