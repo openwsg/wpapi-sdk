@@ -370,9 +370,14 @@ def _write_json(path: Path, doc: Any) -> bytes:
     return data
 
 
-def _plugin_include_flags(m: dict[str, Any]) -> list[str]:
+def _cc_path(path: Path, win_exe: bool) -> str:
+    p = str(path.resolve())
+    return sp.check_output(["wslpath", "-m", p], text=True).strip() if (win_exe and os.name != "nt") else p
+
+
+def _plugin_include_flags(m: dict[str, Any], win_exe: bool = False) -> list[str]:
     dirs = dict.fromkeys([".", *m["cfg"]["dsp"].get("include_dirs", ())])
-    return [f"-I{(m['repo_dir'] / d).resolve()}" for d in dirs]
+    return [f"-I{_cc_path(m['repo_dir'] / d, win_exe)}" for d in dirs]
 
 
 def _write_parameter_ids(stage: Path, m: dict[str, Any]) -> None:
@@ -392,7 +397,7 @@ def _find_layout_header(stage: Path, repo: Path, dsp: dict[str, Any]) -> Path:
 def _direct_headers(stage: Path, m: dict[str, Any]) -> None:
     layout_p = _find_layout_header(stage, m["repo_dir"], m["cfg"]["dsp"])
     if layout_p != stage / "layout.h":
-        _source(stage / "layout.h", f'#pragma once\n#include "{layout_p.as_posix()}"\n')
+        shutil.copyfile(layout_p, stage / "layout.h")
     contract, bindings = _emit_direct_contracts(m)
     _source(stage / "route_contract.h", contract)
     _source(stage.parent / "route_bindings.inc", bindings)
@@ -545,9 +550,11 @@ def build_plugin(
             for wfn in sorted(m["win_kernels"])
         ]
         _source(tmp / "win_stub_exports.inc", "".join(stub_lines))
+        win_exe = tc["mingw_cc"].lower().endswith(".exe")
+        win_sdk_inc = f"-I{_cc_path(SDK_ROOT / 'include', win_exe)}"
         stub_dll, main_dll = win64_dir / "GenericMultiCoreProcessor.dll", win64_dir / f"{m['name']}.dll"
         _run([tc["mingw_cc"], "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-DWSG_WINDOWS_V17",
-              f"-I{SDK_ROOT / 'include'}", "-I.", "-shared", "-static", "-s", *MINGW_PE_FLAGS,
+              win_sdk_inc, "-I.", "-shared", "-static", "-s", *MINGW_PE_FLAGS,
               f"-Wl,--image-base,{_image_base(m['family'], 'processor')}",
               "win_stub.c", "-o", stub_dll.relative_to(tmp).as_posix()], tmp)
         asm_embed = ['.section .rdata,"dr"']
@@ -566,7 +573,7 @@ def build_plugin(
             if cond: ctrl_defs.append(flag)
 
         # Ordered read-only -I: SDK public headers and SDK control_src strictly precede generated .inc and plugin dirs.
-        ctrl_inc = [f"-I{SDK_ROOT / 'include'}", "-Icontrol_src", "-I.", "-Iprocessor", *_plugin_include_flags(m)]
+        ctrl_inc = [win_sdk_inc, "-Icontrol_src", "-I.", "-Iprocessor", *_plugin_include_flags(m, win_exe)]
         ctrl_srcs = [f"control_src/{s}" for s in CONTROL_SOURCE_NAMES]
         _run([tc["mingw_cxx"], "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2", "-ffp-contract=off", "-fno-fast-math",
               *ctrl_defs, *ctrl_inc, "-static", "-s", *MINGW_PE_FLAGS,

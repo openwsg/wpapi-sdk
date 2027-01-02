@@ -1,8 +1,10 @@
 """OpenWSG Pure SoundGrid Server WPAPI SDK: Linux DSP and Win64 control shell."""
 from __future__ import annotations
 
-import hashlib
+import hashlib, sys
 from pathlib import Path
+
+sys.dont_write_bytecode = True
 
 VERSION = "1.0.0"
 POLICY_REV = "openwsg-pure-server-v1.0"
