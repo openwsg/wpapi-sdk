@@ -6,6 +6,7 @@
 #include "sfwp/proxy_extensions.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -100,14 +101,21 @@ int hitDrawList(const SfDrawList &draw, float logicalX, float logicalY,
 }
 
 bool isControlBusy(const sfbridge::Native &n, int index) noexcept {
-    return index >= 0 && index < SFWP_PARAMS &&
-           (n.fingers[0][index].active || n.fingers[1][index].active ||
-            n.drag == index || n.secondDrag == index);
+    if (index < 0 || index >= SFWP_PARAMS) return false;
+    if (n.drag == index || n.secondDrag == index) return true;
+    if (!n.gui) return false;
+    for (const auto &viewContacts : n.gui->contacts) {
+        for (const auto &c : viewContacts) {
+            if (c.active && (c.owner == index || c.vertical == index)) return true;
+        }
+    }
+    return false;
 }
 
 int readPointerEvent(sfproxy::Slot &slot, const void *event,
                      float (&pt)[2], sfbridge::EventDetails *outDetails) {
     if (!event) return SF_INVALID;
+    sfview::syncDpiStateFromSlot(slot);
     const auto &probes = slot.native->probes;
     if (!probes.getMouseLocation || probes.getMouseLocation(event, pt) != pt) return SF_FORMAT;
     if (!std::isfinite(pt[0]) || !std::isfinite(pt[1])) return SF_INVALID;
@@ -132,17 +140,21 @@ void cancelBinding(sfproxy::Control &access, int index) {
         n.drag = n.secondDrag = -1;
         n.dragRect = {};
         n.dragOrigin = {};
-        if (sfpanel::customHooks().hasProjectPanel) {
-            n.fingers[0][0] = {};
+        if (sfpanel::customHooks().hasProjectPanel && n.gui) {
+            n.gui->contacts[0][0] = {};
         }
     }
-    for (auto &view : n.fingers) {
-        const auto f = view[index];
-        if (!f.active) continue;
-        if (access.slot->valid(f.owner)) view[f.owner] = {};
-        if (access.slot->valid(f.vertical)) view[f.vertical] = {};
-        if (f.owner >= 0) partner = f.owner == index ? f.vertical : f.owner;
-        view[index] = {};
+    if (n.gui) {
+        for (auto &view : n.gui->contacts) {
+            for (auto &c : view) {
+                if (!c.active) continue;
+                if (c.owner == index || c.vertical == index) {
+                    const int other = (c.owner == index) ? c.vertical : c.owner;
+                    if (other >= 0) partner = other;
+                    c = {};
+                }
+            }
+        }
     }
     if (n.dropSource == index || n.dropTarget == index) n.dropSource = n.dropTarget = -1;
     if (n.selected == index || (partner >= 0 && n.selected == partner)) n.selected = -1;
@@ -262,11 +274,33 @@ int handleMouse(sfproxy::Control &access, const void *event, int phase) {
         // LV1 follows a drag sample with a synthetic origin move. Keep
         // capture; x=0 with a nonzero y remains a real leftmost position.
         if (phase == kPhaseMove && i >= 0 && pt[0] == 0.f && pt[1] == 0.f) return SF_OK;
-        // WaveShell emits (-1,-1) when leaving a view. This isn't the minimum.
-        if (pt[0] == -1.f && pt[1] == -1.f) return release(SF_OK);
+        auto &gui = n.ensureGui();
+        // WaveShell emits (-1,-1) when leaving a view. Release active custom-panel
+        // gestures (momentary Solo/Audition) and clear hover/auto-grab state cleanly.
+        if (pt[0] == -1.f && pt[1] == -1.f) {
+            if (hooks.hasProjectPanel) {
+                if (i >= 0 && hooks.pointer) {
+                    const float endX = gui.hasLastMouse ? gui.lastMouseX : 0.f;
+                    const float endY = gui.hasLastMouse ? gui.lastMouseY : 0.f;
+                    (void)hooks.pointer(access, endX, endY, kPhaseUp, details);
+                }
+                release(SF_OK);
+                gui.hasLastMouse = false;
+                if (hooks.wantsHover && hooks.hover) {
+                    (void)hooks.hover(access, -1.f, -1.f, details);
+                }
+                n.invalidateViews();
+                return SF_OK;
+            }
+            gui.hasLastMouse = false;
+            return release(SF_OK);
+        }
         float viewW = 480.f, viewH = 320.f;
         sfview::logicalViewSize(slot, nullptr, viewW, viewH);
         const auto logical = hostPointToLogical(n, viewW, viewH, pt[0], pt[1], details.eventScale);
+        gui.lastMouseX = logical.x;
+        gui.lastMouseY = logical.y;
+        gui.hasLastMouse = true;
         if (hooks.hasProjectPanel) {
             if (phase == kPhaseMove && i < 0) {
                 return hooks.hover ? hooks.hover(access, logical.x, logical.y, details) : SF_OK;
@@ -277,7 +311,8 @@ int handleMouse(sfproxy::Control &access, const void *event, int phase) {
 #ifdef SFWP_VIEW_CAPACITY
                 if (navigatePage(access, logical.x, logical.y)) return SF_OK;
 #endif
-                SfDrawList list{};
+                SfDrawList &list = gui.inputListScratch;
+                list.count = 0;
                 rc = slot.api().WP_GetDrawInstructions(&slot.h, &list);
                 if (rc) return rc;
                 HitResult hit{};
@@ -307,26 +342,37 @@ int handleTouch(sfproxy::Control &access, const char *name, const void *mem, boo
     const int view = (!name || !*name || !std::strcmp(name, "Primary")) ? 0
                    : !std::strcmp(name, "Aux") ? 1 : -1;
     if (view < 0) return SFWP_UNSUPPORTED;
-    SfDrawList draw{};
-    int rc = slot.api().WP_GetDrawInstructionsForGui(&slot.h, name, &draw);
-    if (rc) return rc;
-    if (draw.count > SFWP_VIEWS || slot.api().descriptor->count > SFWP_PARAMS) return SF_FORMAT;
+    if (slot.api().descriptor->count > SFWP_PARAMS) return SF_FORMAT;
+    auto &n = *slot.native;
+    sfview::syncDpiStateFromSlot(slot);
+    auto &gui = n.ensureGui();
+    static_assert(sizeof(gui.touchPacketScratch) == sizeof(SfProxyTouch) * 128);
+    const auto &hooks = sfpanel::customHooks();
+    SfDrawList &draw = gui.inputListScratch;
+    draw.count = 0;
+    if (!hooks.hasProjectPanel) {
+        int rc = slot.api().WP_GetDrawInstructionsForGui(&slot.h, name, &draw);
+        if (rc) return rc;
+        if (draw.count > SFWP_VIEWS) return SF_FORMAT;
+    } else if (view != 0) {
+        return SFWP_UNSUPPORTED;
+    }
     // The host may reuse its memory object during a synchronous callback.
-    unsigned char data[sizeof(SfProxyTouch) * 128];
+    unsigned char *data = gui.touchPacketScratch;
     SfBytes packet{};
-    rc = slot.borrowBytes(mem, packet, 0, sizeof(data), sizeof(SfProxyTouch));
+    int rc = slot.borrowBytes(mem, packet, 0, sizeof(gui.touchPacketScratch), sizeof(SfProxyTouch));
     const auto bytes = packet.length;
     if (rc || !bytes) return rc;
     std::memcpy(data, packet.data, bytes);
-    auto &n = *slot.native;
-    auto &contacts = n.fingers[view];
+    auto &contacts = gui.contacts[view];
     const auto epoch = slot.recallEpoch;
-    auto release = [&](int i) {
-        const int second = contacts[i].vertical;
-        contacts[i] = {};
-        if (second >= 0) contacts[second] = {};
+    auto releaseSlot = [&](int slotIdx) {
+        if (slotIdx < 0 || unsigned(slotIdx) >= sfbridge::Native::GuiRuntimeState::kMaxTouchContacts) return;
+        const int owner = contacts[slotIdx].owner;
+        const int second = contacts[slotIdx].vertical;
+        contacts[slotIdx] = {};
         if (!view) {
-            sfproxy::notify(access, i, sfproxy::Notice::end);
+            if (owner >= 0) sfproxy::notify(access, owner, sfproxy::Notice::end);
             if (second >= 0) sfproxy::notify(access, second, sfproxy::Notice::end);
         }
     };
@@ -341,11 +387,7 @@ int handleTouch(sfproxy::Control &access, const char *name, const void *mem, boo
     // Waves V17 delivers view-local coordinates for touch as well as mouse/wheel/drop.
     // ModeB_ScaledSurface divides by renderScale inside ViewportTransform::toLogical().
     constexpr float kTouchScale = 1.f;
-    const auto &hooks = sfpanel::customHooks();
     if (hooks.hasProjectPanel) {
-        // A paged panel must resolve touches against the active page. Serialize
-        // its one XY gesture with the mouse instead of hitting hidden XML rows.
-        if (view) return SFWP_UNSUPPORTED;
         auto &finger = contacts[0];
         for (size_t pos = 0; pos < bytes; pos += sizeof(SfProxyTouch)) {
             if (slot.recallEpoch != epoch) break;
@@ -362,8 +404,34 @@ int handleTouch(sfproxy::Control &access, const char *name, const void *mem, boo
                 continue;
             }
             const auto pt = hostPointToLogical(n, viewW, viewH, t.x, t.y, kTouchScale);
-            if (!cancel && hooks.touchPointer) {
-                rc = hooks.touchPointer(access, pt.x, pt.y, down ? kPhaseDown : end ? kPhaseUp : kPhaseMove);
+            sfbridge::EventDetails touchDetails{};
+            touchDetails.eventScale = kTouchScale;
+            touchDetails.button = 0;
+            touchDetails.hasButton = !end && !cancel;
+            touchDetails.hasClickCount = true;
+            touchDetails.clickCount = 1;
+            if (down && !cancel) {
+                const auto ticks = std::chrono::steady_clock::now().time_since_epoch();
+                const uint64_t rawMs = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(ticks).count());
+                const uint64_t nowMs = rawMs ? rawMs : 1ull;
+                const bool dbl = (gui.lastTouchDownMs != 0 && nowMs >= gui.lastTouchDownMs &&
+                                  (nowMs - gui.lastTouchDownMs) <= 380u &&
+                                  std::hypot(pt.x - gui.lastTouchDownX, pt.y - gui.lastTouchDownY) <= 12.f);
+                touchDetails.clickCount = dbl ? 2 : 1;
+                gui.lastTouchDownMs = dbl ? 0u : nowMs;
+                gui.lastTouchDownX = pt.x;
+                gui.lastTouchDownY = pt.y;
+            }
+            gui.lastMouseX = pt.x;
+            gui.lastMouseY = pt.y;
+            gui.hasLastMouse = !end && !cancel;
+            if (cancel && hooks.touchPointer) {
+                (void)hooks.touchPointer(access, pt.x, pt.y, kPhaseUp, touchDetails);
+            } else if (!cancel && hooks.touchPointer) {
+                rc = hooks.touchPointer(access, pt.x, pt.y,
+                                        down ? kPhaseDown : end ? kPhaseUp : kPhaseMove,
+                                        touchDetails);
             }
             if (rc || cancel || end) {
                 finger = {};
@@ -383,19 +451,19 @@ int handleTouch(sfproxy::Control &access, const char *name, const void *mem, boo
         if (t.ignored) continue;
         const auto pt = hostPointToLogical(n, viewW, viewH, t.x, t.y, kTouchScale);
         const float x = pt.x, y = pt.y;
-        int i = -1;
-        for (unsigned j = 0; j < slot.api().descriptor->count; j++) {
-            if (contacts[j].active && contacts[j].id == t.contact) {
-                i = contacts[j].owner;
+        int slotIdx = -1;
+        for (unsigned sIdx = 0; sIdx < sfbridge::Native::GuiRuntimeState::kMaxTouchContacts; ++sIdx) {
+            if (contacts[sIdx].active && contacts[sIdx].id == t.contact) {
+                slotIdx = int(sIdx);
                 break;
             }
         }
         if (t.action & 0x80u) {
-            if (i >= 0) release(i);
+            if (slotIdx >= 0) releaseSlot(slotIdx);
             continue;
         }
         if (t.action & (2u | 32u)) {
-            if (i != -1) continue;
+            if (slotIdx != -1) continue;
 #ifdef SFWP_VIEW_CAPACITY
             if (!view && navigatePage(access, x, y)) {
                 *used = true;
@@ -405,20 +473,28 @@ int handleTouch(sfproxy::Control &access, const char *name, const void *mem, boo
             const int row = hitDrawListRow(draw, x, y);
             if (row < 0) continue;
             const auto &binding = draw.items[row];
-            i = binding.control;
+            const int i = binding.control;
             const int second = sfwp::controls::vertical(binding);
             if (!slot.valid(i) || (second >= 0 && (!slot.valid(second) || i == second))) return SF_FORMAT;
             if (isControlBusy(n, i) || isControlBusy(n, second)) continue;
-            contacts[i] = {t.contact, true, binding.rect, second, i,
-                           {sfwp::controls::action(binding), binding.normalized, x, y}};
-            if (second >= 0) contacts[second] = contacts[i];
-        } else if (i < 0 || !(t.action & 5u)) {
+            int freeSlot = -1;
+            for (unsigned sIdx = 0; sIdx < sfbridge::Native::GuiRuntimeState::kMaxTouchContacts; ++sIdx) {
+                if (!contacts[sIdx].active) {
+                    freeSlot = int(sIdx);
+                    break;
+                }
+            }
+            if (freeSlot < 0) continue;
+            contacts[freeSlot] = {t.contact, true, binding.rect, second, i,
+                                  {sfwp::controls::action(binding), binding.normalized, x, y}};
+            slotIdx = freeSlot;
+        } else if (slotIdx < 0 || !(t.action & 5u)) {
             continue;
         }
-        const auto captured = contacts[i];
-        rc = applyPointerValues(access, captured.rect, i, captured.vertical, x, y, view == 0,
+        const auto captured = contacts[slotIdx];
+        rc = applyPointerValues(access, captured.rect, captured.owner, captured.vertical, x, y, view == 0,
                                 captured.origin, (t.action & (2u | 32u)) != 0u, (t.action & 4u) != 0u);
-        if (slot.recallEpoch == epoch && (rc || (t.action & 4u))) release(i);
+        if (slot.recallEpoch == epoch && (rc || (t.action & 4u))) releaseSlot(slotIdx);
         if (rc) return rc;
         *used = true;
     }
@@ -429,11 +505,13 @@ int handleDrop(sfproxy::Control &access, const void *event, int phase) {
     auto &slot = *access.slot;
     if (!access.isTopLevel()) return SF_STATE;
     if (!event) return SF_INVALID;
-    SfDrawList draw{};
+    auto &n = *slot.native;
+    auto &gui = n.ensureGui();
+    SfDrawList &draw = gui.inputListScratch;
+    draw.count = 0;
     int rc = slot.api().WP_GetDrawInstructions(&slot.h, &draw);
     if (rc) return rc;
     if (draw.count > SFWP_VIEWS) return SF_FORMAT;
-    auto &n = *slot.native;
     alignas(8) float pt[2]{};
     sfbridge::EventDetails evDetails{};
     try {
@@ -477,21 +555,24 @@ int handleKey(void *key, const char *name, const void *event, bool *handled, boo
         *handled = false;
         try {
             const auto &probes = s.native->probes;
-            if (!probes.getKeyChar) return SF_FORMAT;
-            const char c = probes.getKeyChar(event);
+            if (!probes.getKeyChar && !probes.getKeyCode) return SF_FORMAT;
+            const char c = probes.getKeyChar ? probes.getKeyChar(event) : '\0';
             const auto details = sfwpDpi::readEventDetails(probes, event);
             const auto &hooks = sfpanel::customHooks();
-            if (hooks.hasProjectPanel && hooks.hasKeyEx && hooks.key && press) {
+            if (hooks.hasProjectPanel && hooks.hasKeyEx && hooks.key) {
+                if (!press) return SF_OK;
                 const int rc = hooks.key(guard, details.keyCode, c, details.modifiers);
                 if (rc != SFWP_UNSUPPORTED) {
                     *handled = true;
                     return rc;
                 }
             }
-            *handled = (c == '+' || c == '=' || c == '-' || c == '0');
-            if (!*handled || !press) return SF_OK;
+            const bool isNudgeKey = (c == '+' || c == '=' || c == '-' || c == '0');
+            if (!isNudgeKey) return SF_OK;
             const int index = s.native->focus;
-            if (!s.valid(index)) return SF_INVALID;
+            if (!s.valid(index)) return SF_OK;
+            *handled = true;
+            if (!press) return SF_OK;
             if (c == '0') return sfview::commitParameterReset(guard, index);
             return sfview::commitParameterNudge(guard, index, c == '-' ? -1 : 1);
         } catch (...) {
@@ -553,7 +634,9 @@ API WP_DoMouseWheelForGui(void *key, const char *name, const void *event) {
             if (hooks.hasProjectPanel && hooks.wheel) {
                 return hooks.wheel(guard, logical.x, logical.y, delta, details);
             }
-            SfDrawList list{};
+            auto &gui = n.ensureGui();
+            SfDrawList &list = gui.inputListScratch;
+            list.count = 0;
             rc = s.api().WP_GetDrawInstructions(&s.h, &list);
             if (rc) return rc;
             sfinput::HitResult hit{};

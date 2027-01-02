@@ -75,10 +75,14 @@ inline constexpr std::uint32_t kUnderline = 4u;
 inline constexpr std::uint32_t kAllowedMask = kBold | kItalic | kUnderline; // 0x07u
 } // namespace font_flags
 
+inline constexpr std::uint64_t kMaxGraphicStreamBytes = 12000000ull;
+inline constexpr std::uint32_t kDefaultMaxCommands = 65536u;
+
 struct ValidationPolicy {
     Tier maxTier = Tier::Tier1_Vector;
     std::uint32_t maxFloatVertices = 4096; // max 2D points (8192 floats)
-    std::uint32_t maxCommands = 32768;
+    std::uint32_t maxCommands = kDefaultMaxCommands;
+    std::uint64_t maxStreamBytes = kMaxGraphicStreamBytes;
     float minStrokeWidth = 0.25f;
     float maxStrokeWidth = 64.0f;
     bool (*allowNamedAsset)(const char *name, std::size_t length, void *ctx) noexcept = nullptr;
@@ -166,8 +170,9 @@ inline bool validNamedAssetPath(const char *name, std::size_t length) noexcept {
     return true;
 }
 
-inline constexpr bool validStreamSize(std::uint64_t size) noexcept {
-    return size > 120 && size <= 4000000;
+inline constexpr bool validStreamSize(std::uint64_t size,
+                                      std::uint64_t maxBytes = kMaxGraphicStreamBytes) noexcept {
+    return size > 120 && size <= maxBytes;
 }
 
 inline int validateWithPolicy(const char *p,
@@ -178,7 +183,7 @@ inline int validateWithPolicy(const char *p,
                               char *owned = nullptr) noexcept {
     constexpr std::uint32_t end[] = {fourcc::kEndStream, 8};
     if (!p || (owned && owned != p) || !header || headerBytes != 112 ||
-        !validStreamSize(size) ||
+        !validStreamSize(size, policy.maxStreamBytes) ||
         std::memcmp(p, header, headerBytes) ||
         std::memcmp(p + size - sizeof(end), end, sizeof(end))) {
         return SF_FORMAT;
@@ -283,13 +288,10 @@ inline int validateWithPolicy(const char *p,
             (word(op + 8) == fourcc::kTypeInt8 || word(op + 8) == fourcc::kTypeChar) &&
             word(op + 12) == fourcc::kPurposeResourceUrl) {
             const std::uint32_t length = word(op + 16);
-            if (!length || length > 512 || word(op + 20) || word(op + 24)) return SF_FORMAT;
+            if (!length || length > 1024 || word(op + 20) || word(op + 24)) return SF_FORMAT;
             const std::uint32_t span = 28u + ((length + 3u) & ~3u);
             if (word(op + 4) != span || left < span) return SF_FORMAT;
-            for (std::uint32_t j = 0; j < length; ++j) {
-                const unsigned char c = static_cast<unsigned char>(op[28 + j]);
-                if (c < 32 || c > 126) return SF_FORMAT;
-            }
+            if (!validUtf8Text(op + 28, length)) return SF_FORMAT;
             if (owned) std::memset(owned + pos + 28 + length, 0, span - 28u - length);
             pos += span;
             continue;

@@ -1,8 +1,19 @@
 // Compile-time hook bridge for optional author project_panel.hpp / project_view.hpp.
 // Default rendering, caching, redraw diffing, and input/hit-testing live in
-// standalone translation units (proxy_ui.cpp and proxy_input.cpp).
+// standalone translation units (proxy_ui.cpp and proxy_input.cpp) with zero
+// cross-TU struct layout divergence: only lab.cpp (via this file) knows ProjectView.
 #include "proxy_canvas.hpp"
 #include "proxy_view_state.hpp"
+
+#if __has_include("project_view.hpp")
+#include "project_view.hpp"
+#define SFWP_CUSTOM_VIEW
+static_assert(ProjectView::refreshHz >= 1 && ProjectView::refreshHz <= 120,
+              "unsupported view refresh rate");
+static_assert(noexcept(std::declval<ProjectView &>().detach()),
+              "ProjectView::detach() must be noexcept");
+extern "C" int sfwpLearnControl(void *, int, int);
+#endif
 
 namespace sfpanel {
 
@@ -22,23 +33,23 @@ template <typename... Args> inline HookFallback keyEx(Args &&...) noexcept { ret
 
 namespace hooks {
 inline constexpr bool hasPointerEx = !std::is_same_v<
-    decltype(project::pointerEx(std::declval<Control &>(), 0.f, 0.f, 0,
+    decltype(project::pointerEx(std::declval<sfproxy::Control &>(), 0.f, 0.f, 0,
                                 std::declval<const sfbridge::EventDetails &>())),
     project::HookFallback>;
 inline constexpr bool hasHoverEx = !std::is_same_v<
-    decltype(project::hover(std::declval<Control &>(), 0.f, 0.f,
+    decltype(project::hover(std::declval<sfproxy::Control &>(), 0.f, 0.f,
                             std::declval<const sfbridge::EventDetails &>())),
     project::HookFallback>;
 inline constexpr bool hasHoverSimple = !std::is_same_v<
-    decltype(project::hover(std::declval<Control &>(), 0.f, 0.f)),
+    decltype(project::hover(std::declval<sfproxy::Control &>(), 0.f, 0.f)),
     project::HookFallback>;
 inline constexpr bool hasHover = hasHoverEx || hasHoverSimple;
 inline constexpr bool hasWheelEx = !std::is_same_v<
-    decltype(project::wheelEx(std::declval<Control &>(), 0.f, 0.f, 0.f,
+    decltype(project::wheelEx(std::declval<sfproxy::Control &>(), 0.f, 0.f, 0.f,
                               std::declval<const sfbridge::EventDetails &>())),
     project::HookFallback>;
 inline constexpr bool hasKeyEx = !std::is_same_v<
-    decltype(project::keyEx(std::declval<Control &>(), 0, char(0), std::uint32_t(0))),
+    decltype(project::keyEx(std::declval<sfproxy::Control &>(), 0, char(0), std::uint32_t(0))),
     project::HookFallback>;
 
 template <typename R>
@@ -52,12 +63,29 @@ inline int unwrapResult(R r) noexcept {
 }
 
 #ifdef SFWP_CUSTOM_VIEW
+void *dispatchCreateView() {
+    return new ProjectView();
+}
+void dispatchDestroyView(void *p) noexcept {
+    delete static_cast<ProjectView *>(p);
+}
+void dispatchDetachView(void *p) noexcept {
+    if (p) static_cast<ProjectView *>(p)->detach();
+}
 void dispatchRefresh(sfproxy::Slot &s, const SfParams &p) {
     project::refresh(s, p);
+    if (s.native) s.native->markRefreshedFromIdle(s.recallEpoch);
 }
 void dispatchPaintCustom(const VectorCanvas &c, const SfParams &p, sfproxy::Slot &s) {
     project::paint(c, p, s);
 }
+static const bool kRegisteredCustomViewOps = []() noexcept {
+    auto &ops = sfbridge::Native::customViewOps();
+    ops.create = &dispatchCreateView;
+    ops.destroy = &dispatchDestroyView;
+    ops.detach = &dispatchDetachView;
+    return true;
+}();
 #else
 void dispatchPaintPanel(const VectorCanvas &c, const SfParams &p, const SfDrawList &l, int page) {
     project::paint(c, p, l, page);
@@ -85,8 +113,9 @@ int dispatchHover(sfproxy::Control &c, float x, float y, const sfbridge::EventDe
     }
 }
 
-int dispatchTouchPointer(sfproxy::Control &c, float x, float y, int phase) {
-    return project::pointer(c, x, y, phase);
+int dispatchTouchPointer(sfproxy::Control &c, float x, float y, int phase,
+                         const sfbridge::EventDetails &d) {
+    return dispatchPointer(c, x, y, phase, d);
 }
 
 int dispatchWheel(sfproxy::Control &c, float x, float y, int delta,
@@ -108,9 +137,13 @@ const CustomPanelHooks &customHooks() noexcept {
         CustomPanelHooks h{};
         h.hasProjectPanel = true;
 #ifdef SFWP_CUSTOM_VIEW
+        (void)hooks::kRegisteredCustomViewOps;
         h.isCustomView = true;
         h.wantsHover = true;
         h.refreshHz = ProjectView::refreshHz;
+        h.createView = &hooks::dispatchCreateView;
+        h.destroyView = &hooks::dispatchDestroyView;
+        h.detachView = &hooks::dispatchDetachView;
         h.refresh = &hooks::dispatchRefresh;
         h.paintCustom = &hooks::dispatchPaintCustom;
 #else

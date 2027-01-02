@@ -58,11 +58,12 @@ sfbridge::EventDetails readEventDetails(const RuntimeProbes &p, const void *even
         }
         if (p.getMouseButtonPressed) {
             if (const bool *btns = p.getMouseButtonPressed(eventData)) {
-                d.hasButton = true;
+                d.hasButton = false;
                 d.button = 0;
                 for (int b = 0; b < 3; ++b) {
                     if (btns[b]) {
                         d.button = b;
+                        d.hasButton = true;
                         break;
                     }
                 }
@@ -73,22 +74,25 @@ sfbridge::EventDetails readEventDetails(const RuntimeProbes &p, const void *even
             d.clickCount = raw > 0 ? raw : 1;
             d.hasClickCount = true;
         }
-        if (p.getAllKeyModifiers) {
-            bool mods[4]{};
-            p.getAllKeyModifiers(eventData, mods);
+        // Binary-verified WavesLib1 17.1..17.4 WCEventData::UpdateKeyModifiersStateFromSys:
+        //   [0] (+0x90) = VK_CONTROL, [1] (+0x91) = VK_LWIN/VK_RWIN,
+        //   [2] (+0x92) = VK_SHIFT,   [3] (+0x93) = VK_MENU (Alt).
+        auto packWavesModifiers = [](const bool *m) noexcept -> uint32_t {
             uint32_t mask = 0u;
-            for (unsigned i = 0; i < 4u; ++i) {
-                if (mods[i]) mask |= (1u << i);
-            }
-            d.modifiers = mask;
+            if (m[2]) mask |= sfbridge::EventDetails::kModShift;
+            if (m[0]) mask |= sfbridge::EventDetails::kModCtrl;
+            if (m[3]) mask |= sfbridge::EventDetails::kModAlt;
+            if (m[1]) mask |= sfbridge::EventDetails::kModSuper;
+            return mask;
+        };
+        if (p.getAllKeyModifiers) {
+            bool mods[16]{};
+            p.getAllKeyModifiers(eventData, mods);
+            d.modifiers = packWavesModifiers(mods);
             d.hasModifiers = true;
         } else if (p.getKeyModifiers) {
             if (const bool *mods = p.getKeyModifiers(eventData)) {
-                uint32_t mask = 0u;
-                for (unsigned i = 0; i < 4u; ++i) {
-                    if (mods[i]) mask |= (1u << i);
-                }
-                d.modifiers = mask;
+                d.modifiers = packWavesModifiers(mods);
                 d.hasModifiers = true;
             }
         }
