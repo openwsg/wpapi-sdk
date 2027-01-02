@@ -8,6 +8,37 @@ enum {
     WSG_COMPUTE_WORDS = 16, WSG_COMPUTE_VERSION = 1
 };
 
+typedef enum WsgComputeTopology {
+    WSG_COMPUTE_TOPOLOGY_SAMPLE_BLOCK         = 1u,
+    WSG_COMPUTE_TOPOLOGY_CAUSAL_WINDOW        = 2u,
+    WSG_COMPUTE_TOPOLOGY_CROSS_INSTANCE_COEFF = 3u,
+    WSG_COMPUTE_TOPOLOGY_WAVEFORM_STREAM      = 4u
+} WsgComputeTopology;
+
+typedef enum WsgComputeActiveBackend {
+    WSG_COMPUTE_BACKEND_PREPARING    = 0u,
+    WSG_COMPUTE_BACKEND_HOST_DIRECT  = 1u,
+    WSG_COMPUTE_BACKEND_SIMD_POOL    = 2u,
+    WSG_COMPUTE_BACKEND_ACCELD_CPU   = 3u,
+    WSG_COMPUTE_BACKEND_ACCELD_GPU   = 4u,
+    WSG_COMPUTE_BACKEND_FAULT_LOCKED = 5u
+} WsgComputeActiveBackend;
+
+typedef enum WsgComputeFaultPolicyCode {
+    WSG_COMPUTE_POLICY_BYPASS_DRY       = 0u,
+    WSG_COMPUTE_POLICY_HOLD_SAFE_COEFFS = 1u,
+    WSG_COMPUTE_POLICY_MUTE_SMOOTH      = 2u
+} WsgComputeFaultPolicyCode;
+
+typedef enum WsgComputeSubcode {
+    WSG_COMPUTE_SUB_OK          = 0u,
+    WSG_COMPUTE_SUB_NO_QUOTA    = 1u,
+    WSG_COMPUTE_SUB_NO_ACCELD   = 2u,
+    WSG_COMPUTE_SUB_HOLD_ACTIVE = 3u,
+    WSG_COMPUTE_SUB_FLAP_LOCKED = 4u,
+    WSG_COMPUTE_SUB_SUSPENDED   = 5u
+} WsgComputeSubcode;
+
 /* §3.6, little-endian. Keep WSGT at its original state_words - 50. */
 typedef struct WsgComputeTelemetryV1 {
     uint32_t magic, version, seq, epoch;

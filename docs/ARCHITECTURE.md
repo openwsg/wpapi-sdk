@@ -26,8 +26,8 @@
 | `native/wsg_rt_guard.h`, `native/wsg_stepper.h` | Fail-silent output recovery, MXCSR scope, coefficient caching and causal window processing |
 | `native/wsg_compute_telemetry.h` | An optional 16-word WSGC segment alongside the original 50-word WSGT. Both must have matching even sequences and epochs. |
 | `native/wsg_backend_route.h` | Load-time once-only backend route state machine (`UNBOUND -> ACCELD | LOCAL | BYPASS_OFFLINE | NO_QUOTA`), preventing runtime cross-backend switching. |
-| `native/wsg_compute_abi.h`, `native/wsg_accel_engine_abi.h` | C11/C++ firmware Pure-SHM v3 (80 slots, transparent 4 KiB request / 16 KiB reply payloads, `WSG_BACKEND_AUTO`, `wsg_arena_alive`) and loadable Engine ABI v2 (`wsg_accel_engine_v2`). The daemon runs outside the SDK. |
-| `native/wsg_meter.h` | `WsgTelemetryFrame` (`WSGT` v1) & `WsgSpectrumHeader` (`WSG2` v2 Q8.8/FP32) lock-free seqlock + CRC32 + bypass-reason packing |
+| `native/wsg_compute_abi.h`, `native/wsg_accel_engine_abi.h` | C11/C++ firmware Pure-SHM v3 (80 slots, transparent 4 KiB request / 16 KiB reply payloads, `WSG_BACKEND_AUTO`, `wsg_arena_alive`, PID+pidns `owner_token` crash-pin reclamation) and loadable Engine ABI v2 (`wsg_accel_engine_v2`, including optional `build_calibration_request`). The daemon runs outside the SDK. |
+| `native/wsg_meter.h` | `WsgTelemetryFrame` (`WSGT` v1) & `WsgSpectrumHeader` (`WSG2` v2 Q8.8/FP32) dual-ended DMA anti-tear seqlock (`seq` / `seq_commit` pre-invalidation + 32-bit atomic word transport) + bypass-reason packing |
 | `native/wsg_route.h`, `native/wsg_memory.h`, `native/wsg_transport.h`, `native/wpapi_control.h`, `native/wpapi3.h` | V17 `Coefs`/`States`/`ExternalReq` route contract, `Wp17Buffer` / `Wp17Location` DMA descriptors, and 64-byte `Wp17Api3Call` ABI |
 | `native/wsg_cue_link.h`, `sfwp/cue_link.hpp` | Session-local lock-free control-plane shared-memory bus for PA-safe headphone Solo / Sidechain Audition |
 | `sfwp/dsp.hpp`, `sfwp/block.hpp`, `sfwp/block_native.hpp` | Pure Linux `block`-mode DSP views, channel normalization, and `sfwp::Ramp` |

@@ -23,6 +23,18 @@ class TestNativeHeaders(unittest.TestCase):
     def test_rt_guard_stepper_and_companion(self):
         self._run_fixture("rt_headers_test")
 
+    def test_c11_rt_headers_and_async_valid_probe(self):
+        sdk = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("rt_headers_test", "valid_probe"):
+                exe = Path(tmp) / f"{name}_c11"
+                subprocess.run([
+                    "gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-pedantic",
+                    "-Iinclude", "-fno-math-errno", "-mno-avx512f",
+                    f"tests/linux_rt/{name}.c", "-pthread", "-lm", "-o", exe,
+                ], cwd=sdk, check=True, timeout=90)
+                subprocess.run([exe], cwd=tmp, check=True, stdout=subprocess.PIPE, timeout=30)
+
     def test_meter_split_headers_standalone_c11_and_cpp20_pedantic(self):
         sdk = Path(__file__).resolve().parents[1]
         cases = (

@@ -226,6 +226,52 @@ static void corrupt_lane() {
     }
 }
 
+static void interrupted_recovery_and_64bit_rate() {
+    // 1. Subnormal wet sample in non-smooth wsg_bypass_select_frame must flush to +0.0f.
+    const float dry0 = 0.5f, sub_wet = sample(1u);
+    float out0 = 1.0f;
+    CHECK(wsg_bypass_select_frame(1, 0, 0, 1, &dry0, &sub_wet, &out0) == WSG_BYPASS_NONE);
+    CHECK(bits(out0) == 0u);
+
+    // 2. BYPASS_DRY -> WET fade-in interrupted mid-ramp by missing wet (wet == NULL):
+    // live dry_gain must continue monotonically from 0.5 -> 1.0 without collapsing to 1/k.
+    constexpr unsigned k = 64;
+    WsgBypassLine line{};
+    CHECK(wsg_bypass_line_init_smooth(&line, 1, 0, nullptr, 0, k));
+    float y = 0.0f;
+    const float s0 = 0.8f;
+    wsg_bypass_line_step_action(&line, &s0, 0, 0, WSG_FAULT_ACTION_BYPASS_DRY, nullptr, &y);
+    CHECK(line.ramp.dry_gain == 1.0f && line.ramp.wet_gain == 0.0f);
+    for (unsigned i = 0; i < k / 2; ++i) {
+        const float x = std::sin(0.13f * float(i + 1));
+        const float w = 0.5f * x;
+        wsg_bypass_line_step_action(&line, &x, 0, 0, WSG_FAULT_ACTION_WET, &w, &y);
+    }
+    CHECK(std::abs(line.ramp.dry_gain - 0.5f) < 1e-6f);
+    float prev_dry_gain = line.ramp.dry_gain;
+    for (unsigned i = 0; i < k; ++i) {
+        const float x = std::sin(0.13f * float(k / 2 + i + 1));
+        wsg_bypass_line_step_action(&line, &x, 0, 0, WSG_FAULT_ACTION_BYPASS_DRY, nullptr, &y);
+        CHECK(line.ramp.dry_gain > prev_dry_gain || std::abs(line.ramp.dry_gain - 1.0f) < 1e-6f);
+        prev_dry_gain = line.ramp.dry_gain;
+    }
+    CHECK(line.ramp.dry_gain == 1.0f && line.ramp.wet_gain == 0.0f);
+
+    // 3. 64-bit Pure-SHM v3 session_id with low 32 bits == 0 + dynamic sample-rate switch.
+    WsgFaultController ctrl{};
+    CHECK(wsg_fault_controller_init(&ctrl, WSG_FAULT_BYPASS_DRY, 48000));
+    const uint64_t sid_low_zero = UINT64_C(1) << 32;
+    const uint64_t epoch64 = (UINT64_C(4242) << 32) | 7u;
+    CHECK(wsg_fault_controller_hop_at_rate(&ctrl, 96000, epoch64, sid_low_zero, 0, 1) == WSG_FAULT_ACTION_BYPASS_DRY);
+    CHECK(wsg_fault_controller_hop_at_rate(&ctrl, 96000, epoch64, sid_low_zero, 192, 1) == WSG_FAULT_ACTION_WET);
+    CHECK(ctrl.sample_rate == 96000u && ctrl.armed == 1u && ctrl.session_id == sid_low_zero);
+    CHECK(wsg_coeff_is_fresh64(1, 1, sid_low_zero, sid_low_zero, 10, 9, 2) == 1);
+
+    float ring96[512];
+    CHECK(wsg_bypass_line_reconfigure(&line, 256, ring96, 512, 32) == 1);
+    CHECK(line.delay_samples == 256u && line.ramp.xfade_frames == 32u && line.cursor == 0u);
+}
+
 int main() {
     sanitize();
     legacy();
@@ -235,6 +281,7 @@ int main() {
     truncated_tail();
     mute_and_retarget();
     corrupt_lane();
+    interrupted_recovery_and_64bit_rate();
     std::printf("{\"stereo_gain_error\":%.9g,\"sine\":", stereo());
     test_sine_fixture();
     std::puts("}");

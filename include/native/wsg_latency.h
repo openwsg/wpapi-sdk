@@ -22,8 +22,9 @@ static inline
 constexpr
 #endif
 int32_t wsg_round_delay_samples(double samples) {
-    const int32_t whole = (int32_t)samples;
-    return whole + (samples - whole >= 0.5);
+    if (!(samples > 0.0)) return 0;
+    if (samples >= (double)INT32_MAX) return INT32_MAX;
+    return (int32_t)samples + ((samples - (double)(int32_t)samples) >= 0.5 ? 1 : 0);
 }
 
 static inline int wsg_make_delay_plan(double samples, WsgDelayPlan *dest) {

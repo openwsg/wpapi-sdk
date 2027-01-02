@@ -133,9 +133,13 @@ static inline size_t wsg_spectrum_write(void *dst,
     pay_bytes = wsg_spectrum_payload_bytes(payload_format, rta_bins, band_gr_count, spectral_bins);
 
     seq_even = wsg_telemetry_encode_seq(seq);
+    if (seq_even == 0u) return 0u;
     seq_begin = seq_even - 1u;
     out_bytes = (unsigned char *)dst;
+    /* Invalidate both head seq and trailer seq_commit BEFORE mutating payload
+     * words so a forward linear DMA snapshot cannot pair old head with old tail. */
     wsg_telemetry_store_u32(out_bytes + offsetof(WsgSpectrumHeader, seq), seq_begin);
+    wsg_telemetry_store_u32(out_bytes + tot_bytes - sizeof(uint32_t), seq_begin);
     wsg_telemetry_barrier_release();
 
     memset(&hdr, 0, sizeof(hdr));
@@ -163,46 +167,68 @@ static inline size_t wsg_spectrum_write(void *dst,
         if (p >= 1.0f) hdr.clip_mask |= (1u << i);
     }
     hdr.gr_db = wsg_telemetry_sanitize_gr(gr_db);
-    memcpy(out_bytes, &hdr, sizeof(hdr));
+    for (pos = 0u; pos < sizeof(WsgSpectrumHeader); pos += sizeof(uint32_t)) {
+        uint32_t word = 0u;
+        if (pos == offsetof(WsgSpectrumHeader, seq)) continue;
+        memcpy(&word, (const unsigned char *)&hdr + pos, sizeof(word));
+        wsg_telemetry_store_relaxed(out_bytes + pos, word);
+    }
 
     pos = sizeof(WsgSpectrumHeader);
     if (payload_format == (uint32_t)WSG_SPECTRUM_FMT_F32) {
         for (i = 0u; i < rta_bins; ++i) {
             const float v = rta_db ? wsg_telemetry_sanitize_db(rta_db[i], -120.0f) : -120.0f;
-            memcpy(out_bytes + pos, &v, sizeof(v));
-            pos += sizeof(v);
+            uint32_t word = 0u;
+            memcpy(&word, &v, sizeof(word));
+            wsg_telemetry_store_relaxed(out_bytes + pos, word);
+            pos += sizeof(word);
         }
         for (i = 0u; i < band_gr_count; ++i) {
             const float v = band_gr_db ? wsg_telemetry_sanitize_gr(band_gr_db[i]) : 0.0f;
-            memcpy(out_bytes + pos, &v, sizeof(v));
-            pos += sizeof(v);
+            uint32_t word = 0u;
+            memcpy(&word, &v, sizeof(word));
+            wsg_telemetry_store_relaxed(out_bytes + pos, word);
+            pos += sizeof(word);
         }
         for (i = 0u; i < spectral_bins; ++i) {
             const float v = spectral_db ? wsg_telemetry_sanitize_db(spectral_db[i], -120.0f) : -120.0f;
-            memcpy(out_bytes + pos, &v, sizeof(v));
-            pos += sizeof(v);
+            uint32_t word = 0u;
+            memcpy(&word, &v, sizeof(word));
+            wsg_telemetry_store_relaxed(out_bytes + pos, word);
+            pos += sizeof(word);
         }
     } else {
+        uint32_t pack_word = 0u;
+        uint32_t half = 0u;
         for (i = 0u; i < rta_bins; ++i) {
             const int16_t q = rta_db ? wsg_spectrum_db_to_q8_8(rta_db[i]) : wsg_spectrum_db_to_q8_8(-120.0f);
-            memcpy(out_bytes + pos, &q, sizeof(q));
-            pos += sizeof(q);
+            const uint32_t uq = (uint32_t)(uint16_t)q;
+            if (half == 0u) { pack_word = uq; half = 1u; }
+            else { wsg_telemetry_store_relaxed(out_bytes + pos, pack_word | (uq << 16u)); pos += sizeof(uint32_t); pack_word = 0u; half = 0u; }
         }
         for (i = 0u; i < band_gr_count; ++i) {
             const int16_t q = band_gr_db ? wsg_spectrum_db_to_q8_8(wsg_telemetry_sanitize_gr(band_gr_db[i])) : (int16_t)0;
-            memcpy(out_bytes + pos, &q, sizeof(q));
-            pos += sizeof(q);
+            const uint32_t uq = (uint32_t)(uint16_t)q;
+            if (half == 0u) { pack_word = uq; half = 1u; }
+            else { wsg_telemetry_store_relaxed(out_bytes + pos, pack_word | (uq << 16u)); pos += sizeof(uint32_t); pack_word = 0u; half = 0u; }
         }
         for (i = 0u; i < spectral_bins; ++i) {
             const int16_t q = spectral_db ? wsg_spectrum_db_to_q8_8(spectral_db[i]) : wsg_spectrum_db_to_q8_8(-120.0f);
-            memcpy(out_bytes + pos, &q, sizeof(q));
-            pos += sizeof(q);
+            const uint32_t uq = (uint32_t)(uint16_t)q;
+            if (half == 0u) { pack_word = uq; half = 1u; }
+            else { wsg_telemetry_store_relaxed(out_bytes + pos, pack_word | (uq << 16u)); pos += sizeof(uint32_t); pack_word = 0u; half = 0u; }
+        }
+        if (half != 0u) {
+            wsg_telemetry_store_relaxed(out_bytes + pos, pack_word);
+            pos += sizeof(uint32_t);
         }
     }
     while (pos < sizeof(WsgSpectrumHeader) + pay_bytes) {
-        out_bytes[pos++] = 0u;
+        wsg_telemetry_store_relaxed(out_bytes + pos, 0u);
+        pos += sizeof(uint32_t);
     }
-    memcpy(out_bytes + pos, &seq_even, sizeof(seq_even));
+    wsg_telemetry_barrier_release();
+    wsg_telemetry_store_u32(out_bytes + pos, seq_even);
     wsg_telemetry_barrier_release();
     wsg_telemetry_store_u32(out_bytes + offsetof(WsgSpectrumHeader, seq), seq_even);
     wsg_telemetry_barrier_release();
@@ -250,7 +276,10 @@ static inline int wsg_spectrum_read_checked(const void *src,
         wsg_spectrum_zero_outputs(out_hdr, out_rta_db, rta_cap, out_band_gr_db, band_gr_cap, out_spectral_db, spectral_cap);
         return (int)WSG_TELEM_ERR_TORN;
     }
-    memcpy(&hdr, in_bytes, sizeof(hdr));
+    for (pos = 0u; pos < sizeof(hdr); pos += sizeof(uint32_t)) {
+        const uint32_t word = wsg_telemetry_load_relaxed(in_bytes + pos);
+        memcpy((unsigned char *)&hdr + pos, &word, sizeof(word));
+    }
     if (hdr.seq != seq_begin) {
         wsg_spectrum_zero_outputs(out_hdr, out_rta_db, rta_cap, out_band_gr_db, band_gr_cap, out_spectral_db, spectral_cap);
         return (int)WSG_TELEM_ERR_TORN;
@@ -329,51 +358,77 @@ static inline int wsg_spectrum_read_checked(const void *src,
     pos = sizeof(WsgSpectrumHeader);
     if (hdr.payload_format == (uint32_t)WSG_SPECTRUM_FMT_F32) {
         for (i = 0u; i < hdr.rta_bins; ++i) {
+            const uint32_t word = wsg_telemetry_load_relaxed(in_bytes + pos);
             float v = 0.0f;
-            memcpy(&v, in_bytes + pos, sizeof(v));
+            memcpy(&v, &word, sizeof(v));
             if (out_rta_db && i < rta_cap) out_rta_db[i] = v;
-            else if (!isfinite(v)) payload_bad = 1;
-            pos += sizeof(v);
+            else if (!wsg_telemetry_float_is_finite(v)) payload_bad = 1;
+            pos += sizeof(uint32_t);
         }
         for (i = 0u; i < hdr.band_gr_count; ++i) {
+            const uint32_t word = wsg_telemetry_load_relaxed(in_bytes + pos);
             float v = 0.0f;
-            memcpy(&v, in_bytes + pos, sizeof(v));
+            memcpy(&v, &word, sizeof(v));
             if (out_band_gr_db && i < band_gr_cap) out_band_gr_db[i] = v;
-            else if (!isfinite(v) || v > 0.0f) payload_bad = 1;
-            pos += sizeof(v);
+            else if (!wsg_telemetry_float_is_finite(v) || v > 0.0f) payload_bad = 1;
+            pos += sizeof(uint32_t);
         }
         for (i = 0u; i < hdr.spectral_bins; ++i) {
+            const uint32_t word = wsg_telemetry_load_relaxed(in_bytes + pos);
             float v = 0.0f;
-            memcpy(&v, in_bytes + pos, sizeof(v));
+            memcpy(&v, &word, sizeof(v));
             if (out_spectral_db && i < spectral_cap) out_spectral_db[i] = v;
-            else if (!isfinite(v)) payload_bad = 1;
-            pos += sizeof(v);
+            else if (!wsg_telemetry_float_is_finite(v)) payload_bad = 1;
+            pos += sizeof(uint32_t);
         }
     } else {
+        uint32_t cached_word = 0u;
+        uint32_t half = 0u;
         for (i = 0u; i < hdr.rta_bins; ++i) {
-            int16_t q = 0;
-            float v = 0.0f;
-            memcpy(&q, in_bytes + pos, sizeof(q));
+            int16_t q;
+            float v;
+            if (half == 0u) {
+                cached_word = wsg_telemetry_load_relaxed(in_bytes + pos);
+                pos += sizeof(uint32_t);
+                q = (int16_t)(uint16_t)(cached_word & 0xFFFFu);
+                half = 1u;
+            } else {
+                q = (int16_t)(uint16_t)(cached_word >> 16u);
+                half = 0u;
+            }
             v = wsg_spectrum_q8_8_to_db(q);
             if (out_rta_db && i < rta_cap) out_rta_db[i] = v;
-            pos += sizeof(q);
         }
         for (i = 0u; i < hdr.band_gr_count; ++i) {
-            int16_t q = 0;
-            float v = 0.0f;
-            memcpy(&q, in_bytes + pos, sizeof(q));
+            int16_t q;
+            float v;
+            if (half == 0u) {
+                cached_word = wsg_telemetry_load_relaxed(in_bytes + pos);
+                pos += sizeof(uint32_t);
+                q = (int16_t)(uint16_t)(cached_word & 0xFFFFu);
+                half = 1u;
+            } else {
+                q = (int16_t)(uint16_t)(cached_word >> 16u);
+                half = 0u;
+            }
             v = wsg_spectrum_q8_8_to_db(q);
             if (out_band_gr_db && i < band_gr_cap) out_band_gr_db[i] = v;
             else if (q > 0) payload_bad = 1;
-            pos += sizeof(q);
         }
         for (i = 0u; i < hdr.spectral_bins; ++i) {
-            int16_t q = 0;
-            float v = 0.0f;
-            memcpy(&q, in_bytes + pos, sizeof(q));
+            int16_t q;
+            float v;
+            if (half == 0u) {
+                cached_word = wsg_telemetry_load_relaxed(in_bytes + pos);
+                pos += sizeof(uint32_t);
+                q = (int16_t)(uint16_t)(cached_word & 0xFFFFu);
+                half = 1u;
+            } else {
+                q = (int16_t)(uint16_t)(cached_word >> 16u);
+                half = 0u;
+            }
             v = wsg_spectrum_q8_8_to_db(q);
             if (out_spectral_db && i < spectral_cap) out_spectral_db[i] = v;
-            pos += sizeof(q);
         }
     }
     seq_commit = wsg_telemetry_load_u32(in_bytes + expected_tot - sizeof(uint32_t));
@@ -393,20 +448,20 @@ static inline int wsg_spectrum_read_checked(const void *src,
         return (int)WSG_TELEM_ERR_STALE_SEQ;
     }
     for (i = 0u; i < (uint32_t)WSG_TELEMETRY_MAX_CHANNELS; ++i) {
-        if (!isfinite(hdr.peak[i]) || hdr.peak[i] < 0.0f ||
-            !isfinite(hdr.rms[i]) || hdr.rms[i] < 0.0f) {
+        if (!wsg_telemetry_float_is_finite(hdr.peak[i]) || hdr.peak[i] < 0.0f ||
+            !wsg_telemetry_float_is_finite(hdr.rms[i]) || hdr.rms[i] < 0.0f) {
             wsg_spectrum_zero_outputs(out_hdr, out_rta_db, rta_cap, out_band_gr_db, band_gr_cap, out_spectral_db, spectral_cap);
             return (int)WSG_TELEM_ERR_NONFINITE;
         }
     }
-    if (!isfinite(hdr.gr_db) || hdr.gr_db > 0.0f || payload_bad) {
+    if (!wsg_telemetry_float_is_finite(hdr.gr_db) || hdr.gr_db > 0.0f || payload_bad) {
         wsg_spectrum_zero_outputs(out_hdr, out_rta_db, rta_cap, out_band_gr_db, band_gr_cap, out_spectral_db, spectral_cap);
         return (int)WSG_TELEM_ERR_NONFINITE;
     }
     if (out_rta_db) {
         const uint32_t n = hdr.rta_bins < rta_cap ? hdr.rta_bins : rta_cap;
         for (i = 0u; i < n; ++i) {
-            if (!isfinite(out_rta_db[i])) {
+            if (!wsg_telemetry_float_is_finite(out_rta_db[i])) {
                 wsg_spectrum_zero_outputs(out_hdr, out_rta_db, rta_cap, out_band_gr_db, band_gr_cap, out_spectral_db, spectral_cap);
                 return (int)WSG_TELEM_ERR_NONFINITE;
             }
@@ -415,7 +470,7 @@ static inline int wsg_spectrum_read_checked(const void *src,
     if (out_band_gr_db) {
         const uint32_t n = hdr.band_gr_count < band_gr_cap ? hdr.band_gr_count : band_gr_cap;
         for (i = 0u; i < n; ++i) {
-            if (!isfinite(out_band_gr_db[i]) || out_band_gr_db[i] > 0.0f) {
+            if (!wsg_telemetry_float_is_finite(out_band_gr_db[i]) || out_band_gr_db[i] > 0.0f) {
                 wsg_spectrum_zero_outputs(out_hdr, out_rta_db, rta_cap, out_band_gr_db, band_gr_cap, out_spectral_db, spectral_cap);
                 return (int)WSG_TELEM_ERR_NONFINITE;
             }
@@ -424,7 +479,7 @@ static inline int wsg_spectrum_read_checked(const void *src,
     if (out_spectral_db) {
         const uint32_t n = hdr.spectral_bins < spectral_cap ? hdr.spectral_bins : spectral_cap;
         for (i = 0u; i < n; ++i) {
-            if (!isfinite(out_spectral_db[i])) {
+            if (!wsg_telemetry_float_is_finite(out_spectral_db[i])) {
                 wsg_spectrum_zero_outputs(out_hdr, out_rta_db, rta_cap, out_band_gr_db, band_gr_cap, out_spectral_db, spectral_cap);
                 return (int)WSG_TELEM_ERR_NONFINITE;
             }

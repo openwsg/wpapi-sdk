@@ -42,7 +42,8 @@ static inline unsigned wsg_zero_outputs(WsgAudioBuffer *out, int64_t no, int64_t
 
 static inline uint32_t wsg_fp_guard_enter(void) {
     const uint32_t saved = _mm_getcsr();
-    _mm_setcsr(saved | 0x8040u);
+    /* Enable FTZ (0x8000) + DAZ (0x0040) and mask all 6 SIMD FP traps (0x1F80). */
+    _mm_setcsr(saved | 0x9FC0u);
     return saved;
 }
 static inline void wsg_fp_guard_leave(uint32_t saved) { _mm_setcsr(saved); }
@@ -120,9 +121,13 @@ static inline int wsg_outputs_finite(const WsgRtBlock *b) {
     for (int64_t c = 0; c < b->no; ++c) {
         const WsgAudioBuffer *a = b->out + c;
         if (a->format == WSG_PCM16) continue;
-        const float *data = (const float *)a->data;
-        for (size_t i = 0; i < (size_t)b->frames; ++i)
-            if (wsg_fp32_exp(data[i * a->stride]) == 255u) return 0;
+        float *data = (float *)a->data;
+        for (size_t i = 0; i < (size_t)b->frames; ++i) {
+            const float x = data[i * (size_t)a->stride];
+            const uint32_t e = wsg_fp32_exp(x);
+            if (e == 255u) return 0;
+            if (e == 0u) data[i * (size_t)a->stride] = 0.f;
+        }
     }
     return 1;
 }

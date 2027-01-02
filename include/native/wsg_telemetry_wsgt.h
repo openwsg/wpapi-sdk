@@ -63,16 +63,33 @@ static inline uint32_t wsg_current_binding_epoch(void) {
 }
 #endif
 
-/* Map logical seq (1..WSG_TELEMETRY_SEQ_RING) onto the 31-bit non-zero even ring
- * {2, 4, 6, ..., 0xfffffffe} with exact period 0x7fffffff.
- * Returns 0u for logical_seq == 0u (sentinel / invalid).
- * Note: Because 0xffffffff values cannot map injectively into 0x7fffffff even
- * slots, callers maintaining a logical counter must wrap at WSG_TELEMETRY_SEQ_RING
- * (or advance encoded values directly with wsg_telemetry_next_seq). */
+static inline int wsg_telemetry_float_is_finite(float v) {
+    uint32_t bits = 0u;
+    memcpy(&bits, &v, sizeof(bits));
+    return ((bits >> 23) & 0xFFu) != 0xFFu;
+}
+
+/* Map logical seq (1..0xfffffffe) onto the 31-bit non-zero even ring
+ * {2, 4, 6, ..., 0xfffffffe} with exact period WSG_TELEMETRY_SEQ_RING (0x7fffffff)
+ * using division-free Mersenne reduction. Both 0u and 0xffffffffu return 0u
+ * (sentinel / skip), so a plain wrapping 32-bit `++seq` counter spans
+ * 2 * 0x7fffffff = 0xfffffffe frames with zero duplicate even seqlock values. */
 static inline uint32_t wsg_telemetry_encode_seq(uint32_t logical_seq) {
-    if (logical_seq == 0u) return 0u;
-    const uint32_t ring_idx = (logical_seq - 1u) % (uint32_t)WSG_TELEMETRY_SEQ_RING;
-    return (ring_idx + 1u) << 1u;
+    uint32_t x, r;
+    if (logical_seq == 0u || logical_seq == 0xffffffffu) return 0u;
+    x = logical_seq - 1u;
+    r = (x & 0x7fffffffu) + (x >> 31u);
+    if (r >= 0x7fffffffu) r -= 0x7fffffffu;
+    return (r + 1u) << 1u;
+}
+
+static inline uint32_t wsg_telemetry_step_logical_seq(uint32_t *counter) {
+    uint32_t next;
+    if (!counter) return 1u;
+    next = *counter + 1u;
+    if (next == 0u || next > (uint32_t)WSG_TELEMETRY_SEQ_RING) next = 1u;
+    *counter = next;
+    return next;
 }
 
 /* Advance an encoded committed even seqlock on {2, 4, ..., 0xfffffffe}, wrapping
@@ -280,9 +297,11 @@ static inline void wsg_telemetry_write(void *dst_states_tail,
     unsigned char *dst_bytes;
     if (!dst_states_tail || seq == 0u) return;
     seq_even = wsg_telemetry_encode_seq(seq);
-    seq_begin = seq_even - 1u; /* odd: write in progress */
+    if (seq_even == 0u) return;
+    seq_begin = seq_even - 1u; /* odd: write in progress (invalidate both head and tail for DMA anti-tear) */
     dst_bytes = (unsigned char *)dst_states_tail;
     wsg_telemetry_store_u32(dst_bytes + offsetof(WsgTelemetryFrame, seq), seq_begin);
+    wsg_telemetry_store_u32(dst_bytes + offsetof(WsgTelemetryFrame, seq_commit), seq_begin);
     wsg_telemetry_barrier_release();
 
     memset(&frame, 0, sizeof(frame));
@@ -315,10 +334,13 @@ static inline void wsg_telemetry_write(void *dst_states_tail,
     frame.seq_commit = seq_even;
     for (i = 0u; i < sizeof(frame); i += sizeof(uint32_t)) {
         uint32_t word;
-        if (i == offsetof(WsgTelemetryFrame, seq)) continue;
+        if (i == offsetof(WsgTelemetryFrame, seq) ||
+            i == offsetof(WsgTelemetryFrame, seq_commit)) continue;
         memcpy(&word, (const unsigned char *)&frame + i, sizeof(word));
         wsg_telemetry_store_relaxed(dst_bytes + i, word);
     }
+    wsg_telemetry_barrier_release();
+    wsg_telemetry_store_u32(dst_bytes + offsetof(WsgTelemetryFrame, seq_commit), seq_even);
     wsg_telemetry_barrier_release();
     wsg_telemetry_store_u32(dst_bytes + offsetof(WsgTelemetryFrame, seq), seq_even);
     wsg_telemetry_barrier_release();
@@ -371,16 +393,16 @@ static inline int wsg_telemetry_read_checked(const void *src,
         return (int)WSG_TELEM_ERR_RANGE;
     }
     for (i = 0u; i < (uint32_t)WSG_TELEMETRY_MAX_CHANNELS; ++i) {
-        if (!isfinite(tmp.peak[i]) || tmp.peak[i] < 0.0f ||
-            !isfinite(tmp.rms[i]) || tmp.rms[i] < 0.0f) {
+        if (!wsg_telemetry_float_is_finite(tmp.peak[i]) || tmp.peak[i] < 0.0f ||
+            !wsg_telemetry_float_is_finite(tmp.rms[i]) || tmp.rms[i] < 0.0f) {
             return (int)WSG_TELEM_ERR_NONFINITE;
         }
     }
-    if (!isfinite(tmp.gr_db) || tmp.gr_db > 0.0f) {
+    if (!wsg_telemetry_float_is_finite(tmp.gr_db) || tmp.gr_db > 0.0f) {
         return (int)WSG_TELEM_ERR_NONFINITE;
     }
     for (i = 0u; i < tmp.rta_count; ++i) {
-        if (!isfinite(tmp.rta_db[i])) {
+        if (!wsg_telemetry_float_is_finite(tmp.rta_db[i])) {
             return (int)WSG_TELEM_ERR_NONFINITE;
         }
     }

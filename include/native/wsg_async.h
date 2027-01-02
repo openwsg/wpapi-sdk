@@ -1,7 +1,8 @@
 #ifndef WSG_NATIVE_ASYNC_H
 #define WSG_NATIVE_ASYNC_H
 /* OpenWSG Pure SoundGrid Server Async Compute & 4-Generation Lifetime Contract
- * Serialize queue operations per instance; workers return tickets to the owner.
+ * Single-owner state machine on the RT owner thread (pair cross-thread workers
+ * with a lock-free SPSC transport such as WsgMailbox, then deliver & poll on RT).
  * Give each live instance a distinct instance_gen. Generations and task sequences
  * skip zero; sample intervals [apply_start, apply_end) use a monotonic clock.
  */
@@ -365,6 +366,20 @@ static inline SfAsyncOutcome sf_async_submit_ticket(SfAsyncQueue *q, SfResourceL
         if (q->slots[i].state == SF_JOB_FREE) { slot_idx = i; break; }
     }
     if (slot_idx == q->capacity) {
+        /* Reclaim an already-revoked in-flight slot (e.g. overwritten by a latest-only
+         * transport where the worker will never deliver). Bumping slot_gen + 64-bit
+         * token fences any delayed stale delivery without touching the new occupant. */
+        for (uint32_t i = 0; i < q->capacity; ++i) {
+            if (q->slots[i].state == SF_JOB_SUBMITTED && q->slots[i].revoked) {
+                if (q->in_flight) --q->in_flight;
+                sf_life_release_inflight(life);
+                sf_async_recycle_slot(&q->slots[i]);
+                slot_idx = i;
+                break;
+            }
+        }
+    }
+    if (slot_idx == q->capacity) {
         ++q->queue_full_count;
         if (q->data_class == SF_DATA_STATEFUL ||
             (q->data_class == SF_DATA_WAVEFORM && !sf_async_superseded(q, id.seq))) {
@@ -401,9 +416,14 @@ static inline void sf_async_revoke_all(SfAsyncQueue *q) {
             sf_async_recycle_slot(s);
         }
     }
+    q->last_accepted_seq = 0u;
+    q->max_submitted_seq = 0u;
+    q->fault_seq_watermark = 0u;
+    q->has_valid_value = 0u;
     q->has_committed_range = 0u;
     q->last_apply_start = 0u;
     q->last_apply_end = 0u;
+    q->healthy = 1u;
 }
 
 static inline SfAsyncOutcome sf_async_deliver_ticket_ex(SfAsyncQueue *q, SfResourceLifetime *life,
@@ -497,6 +517,32 @@ static inline void sf_async_on_device_lost(SfAsyncQueue *q, SfResourceLifetime *
     }
 }
 
+static inline int sf_async_recover_device(SfAsyncQueue *q, SfResourceLifetime *life) {
+    if (!q || !life) return 0;
+    if (life->state == SF_LIFE_RELEASED || life->state == SF_LIFE_UNPREPARED) return 0;
+    life->device_lost = 0u;
+    life->in_flight = 0u;
+    sf_life_bump_binding(life);
+    life->state = SF_LIFE_ACTIVE;
+    life->accept_submissions = 1u;
+    life->allow_history_write = 1u;
+    for (uint32_t i = 0; i < q->capacity; ++i) {
+        if (q->slots[i].state != SF_JOB_FREE) {
+            sf_async_recycle_slot(&q->slots[i]);
+        }
+    }
+    q->in_flight = 0u;
+    q->last_accepted_seq = 0u;
+    q->max_submitted_seq = 0u;
+    q->fault_seq_watermark = 0u;
+    q->has_valid_value = 0u;
+    q->has_committed_range = 0u;
+    q->last_apply_start = 0u;
+    q->last_apply_end = 0u;
+    q->healthy = 1u;
+    return 1;
+}
+
 static inline int sf_async_commit_current(const SfAsyncQueue *q, const SfResourceLifetime *life) {
     return q->has_valid_value && q->has_committed_range && q->healthy &&
            life->state == SF_LIFE_ACTIVE && life->allow_history_write && !life->device_lost &&
@@ -579,16 +625,27 @@ static inline SfAsyncOutcome sf_async_poll_and_consume(SfAsyncQueue *q,
             continue;
         }
         const uint64_t cand_input_end = s->id.input_start + s->id.input_len;
-        const uint64_t distance = sf_async_seq_distance(s->id.seq, q->last_accepted_seq);
+        const int new_stateful_gen =
+            (s->id.prev_seq == 0u) &&
+            (!q->has_valid_value ||
+             q->last_committed_instance_gen != s->id.instance_gen ||
+             q->last_committed_binding_gen != s->id.binding_gen ||
+             q->last_committed_model_gen != s->id.model_gen ||
+             q->last_committed_history_gen != s->id.history_gen);
+        const uint64_t distance = new_stateful_gen
+                                      ? 1u
+                                      : sf_async_seq_distance(s->id.seq, q->last_accepted_seq);
         if (q->data_class == SF_DATA_STATEFUL) {
-            int range_gap = sf_async_commit_current(q, life) && s->id.input_start != q->last_input_end;
-            if (!q->healthy || s->id.prev_seq != q->last_accepted_seq || distance != 1u || range_gap) {
-                const uint64_t fseq = s->id.seq;
-                ++q->gap_faults;
-                sf_async_recycle_slot(s);
-                sf_async_mark_fault(q, fseq);
-                last_outcome = SF_ASYNC_GAP_FAULT;
-                continue;
+            if (!new_stateful_gen) {
+                int range_gap = sf_async_commit_current(q, life) && s->id.input_start != q->last_input_end;
+                if (!q->healthy || s->id.prev_seq != q->last_accepted_seq || distance != 1u || range_gap) {
+                    const uint64_t fseq = s->id.seq;
+                    ++q->gap_faults;
+                    sf_async_recycle_slot(s);
+                    sf_async_mark_fault(q, fseq);
+                    last_outcome = SF_ASYNC_GAP_FAULT;
+                    continue;
+                }
             }
         } else {
             if (q->data_class == SF_DATA_CONTROL) {

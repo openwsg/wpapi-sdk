@@ -1,8 +1,11 @@
 /* C11 public-header regressions. Link with -pthread -lm. */
-#include "native/wsg_shared_pool.h"
+#include "native/wsg_async.h"
+#include "native/wsg_latency.h"
 #include "native/wsg_stepper.h"
 #include "native/wsg_buffer_checks.h"
 #include "native/wsg_compute_telemetry.h"
+#include "native/wsg_spectrum_wsg2.h"
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,6 +34,97 @@ static void test_unaligned_samples(void) {
     wsg_store_sample(&lane, 0, .5f);
     CHECK(wsg_load_sample(&lane, 0) == .5f);
     CHECK(raw[0] == 0 && raw[sizeof(raw) - 1] == 0);
+
+    /* Unknown format must never write int16_t into a float buffer. */
+    memset(raw, 0x5a, sizeof(raw));
+    lane.format = 99;
+    wsg_store_sample(&lane, 0, 0.75f);
+    CHECK(wsg_load_sample(&lane, 0) == 0.f && raw[1] == 0x5a && raw[2] == 0x5a);
+}
+
+static void test_c11_stepper_and_latency(void) {
+    WsgWindowStepper st = {999u};
+    wsg_stepper_init(&st);
+    CHECK(st.phase == 0u);
+    CHECK(wsg_stepper_tick(&st, 4u) == 0u && wsg_stepper_tick(&st, 4u) == 1u);
+    st.phase = 9u;
+    CHECK(wsg_stepper_tick(&st, 4u) == 1u && st.phase == 2u);
+
+    CHECK(wsg_round_delay_samples(-1.7) == 0);
+    CHECK(wsg_round_delay_samples((double)NAN) == 0);
+    CHECK(wsg_round_delay_samples((double)INFINITY) == INT32_MAX);
+    CHECK(wsg_round_delay_samples(3.0e9) == INT32_MAX);
+}
+
+static void test_async_recovery_and_revoked_reclaim(void) {
+    SfResourceLifetime life;
+    SfAsyncQueue q;
+    SfAsyncTicket t1, t2, t3;
+    uint64_t seq = 0u;
+    sf_life_init(&life, 1u, 0u, 0u, 0u);
+    CHECK(sf_life_prepare(&life) && sf_life_activate(&life));
+    CHECK(sf_async_init(&q, SF_DATA_STATEFUL, 2u, 0u, 0.0, 0.0));
+
+    /* Stateful genesis -> gap fault -> bump history -> genesis recovery. */
+    CHECK(sf_async_submit_ticket(&q, &life, sf_life_make_id(&life, 1u, 0u, 0u, 8u, 16u), &t1) == SF_ASYNC_ACCEPTED);
+    CHECK(sf_async_deliver_ticket(&q, &life, t1, life.history_gen, 0.5, 1.0, 1) == SF_ASYNC_ACCEPTED);
+    CHECK(sf_async_poll_and_consume(&q, &life, 2u, 8u, &seq) == SF_ASYNC_ACCEPTED && q.healthy == 1u);
+
+    CHECK(sf_async_submit_ticket(&q, &life, sf_life_make_id(&life, 2u, 1u, 16u, 8u, 32u), &t2) == SF_ASYNC_ACCEPTED);
+    CHECK(sf_async_deliver_ticket(&q, &life, t2, life.history_gen, 0.5, 2.0, 1) == SF_ASYNC_ACCEPTED);
+    CHECK(sf_async_poll_and_consume(&q, &life, 2u, 24u, &seq) == SF_ASYNC_GAP_FAULT && q.healthy == 0u);
+
+    sf_life_bump_history(&life);
+    sf_async_revoke_all(&q);
+    CHECK(sf_async_submit_ticket(&q, &life, sf_life_make_id(&life, 1u, 0u, 24u, 8u, 40u), &t3) == SF_ASYNC_ACCEPTED);
+    CHECK(sf_async_deliver_ticket(&q, &life, t3, life.history_gen, 0.75, 3.0, 1) == SF_ASYNC_ACCEPTED);
+    CHECK(sf_async_poll_and_consume(&q, &life, 2u, 32u, &seq) == SF_ASYNC_ACCEPTED);
+    CHECK(q.healthy == 1u && seq == 1u && q.live_history == 3.0);
+
+    /* Revoked slots from overwritten latest-only transport must be reclaimable. */
+    CHECK(sf_async_submit_ticket(&q, &life, sf_life_make_id(&life, 2u, 1u, 32u, 8u, 48u), &t1) == SF_ASYNC_ACCEPTED);
+    CHECK(sf_async_submit_ticket(&q, &life, sf_life_make_id(&life, 3u, 2u, 40u, 8u, 56u), &t2) == SF_ASYNC_ACCEPTED);
+    sf_life_bump_history(&life);
+    sf_async_revoke_all(&q);
+    CHECK(sf_async_submit_ticket(&q, &life, sf_life_make_id(&life, 1u, 0u, 0u, 8u, 16u), &t3) == SF_ASYNC_ACCEPTED);
+    /* Stale worker delivering t1 after slot reclaim must be rejected without touching t3. */
+    CHECK(sf_async_deliver_ticket(&q, &life, t1, 1u, 0.1, 0.1, 1) == SF_ASYNC_STALE_DROP);
+    CHECK(q.in_flight == 2u);
+
+    /* Device lost -> recover device. */
+    sf_async_on_device_lost(&q, &life);
+    CHECK(life.state == SF_LIFE_FAULTED && !sf_async_recover_device(NULL, &life));
+    CHECK(sf_async_recover_device(&q, &life) && life.state == SF_LIFE_ACTIVE && q.healthy == 1u && q.in_flight == 0u);
+}
+
+static void test_telemetry_dma_antitear_and_wrap(void) {
+    _Alignas(4) unsigned char spec_buf[512] = {0};
+    _Alignas(4) unsigned char dma_snap[512] = {0};
+    WsgSpectrumHeader hdr;
+    float rta1[8] = {-10, -20, -30, -40, -50, -60, -70, -80};
+    float out_rta[8] = {0};
+    size_t n = wsg_spectrum_write(spec_buf, sizeof(spec_buf), 1u, 5u, WSG_TELEM_FLAG_RTA,
+                                  WSG_SPECTRUM_FMT_F32, 1u, NULL, NULL, 0u, -2.f,
+                                  8u, rta1, 0u, NULL, 0u, NULL);
+    CHECK(n == sizeof(WsgSpectrumHeader) + 32u + 4u);
+    CHECK(wsg_spectrum_read_checked(spec_buf, n, 5u, 0u, &hdr, out_rta, 8u, NULL, 0u, NULL, 0u) == WSG_TELEM_OK);
+    CHECK(hdr.seq == 2u && out_rta[7] == -80.f);
+
+    /* Simulate a forward DMA snapshot that read head.seq == 2 before frame 2 started,
+     * while frame 2 pre-invalidated tail.seq_commit to odd (3) before finishing payload. */
+    memcpy(dma_snap, spec_buf, n);
+    {
+        const uint32_t odd_in_flight = 3u;
+        memcpy(dma_snap + n - sizeof(uint32_t), &odd_in_flight, sizeof(uint32_t));
+    }
+    CHECK(wsg_spectrum_read_checked(dma_snap, n, 5u, 0u, &hdr, out_rta, 8u, NULL, 0u, NULL, 0u) == WSG_TELEM_ERR_TORN);
+
+    /* Verify 32-bit ++seq rollover across 0xFFFFFFFE -> 0xFFFFFFFF -> 0 -> 1 produces no duplicate 2. */
+    CHECK(wsg_telemetry_encode_seq(0xFFFFFFFEu) == 0xFFFFFFFEu);
+    CHECK(wsg_telemetry_encode_seq(0xFFFFFFFFu) == 0u);
+    CHECK(wsg_telemetry_encode_seq(0u) == 0u);
+    CHECK(wsg_telemetry_encode_seq(1u) == 2u);
+    CHECK(wsg_telemetry_seq_is_newer(2u, 0xFFFFFFFEu) == 1);
 }
 
 static void test_unaligned_frame(void) {
@@ -86,6 +180,9 @@ static void check_frames(uint32_t expected) {
 int main(void) {
     pthread_t thread;
     test_unaligned_samples();
+    test_c11_stepper_and_latency();
+    test_async_recovery_and_revoked_reclaim();
+    test_telemetry_dma_antitear_and_wrap();
     test_unaligned_frame();
     publish(1);
     check_frames(1);

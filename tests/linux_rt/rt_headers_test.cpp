@@ -96,6 +96,31 @@ static void test_cache() {
     CHECK(!wsg_rt_guard(&b, &policy, &cache, nullptr, nullptr) && y == 0);
     CHECK(!wsg_sanitize_float(std::numeric_limits<float>::denorm_min()));
     CHECK(!wsg_sanitize_float(std::numeric_limits<float>::infinity()));
+
+    // Verify wsg_fp_guard_enter masks all 6 SIMD FP exception traps (0x1F80) and
+    // wsg_outputs_finite flushes subnormals in output lanes before restoring MXCSR.
+    const uint32_t orig_csr = _mm_getcsr();
+    const uint32_t unmasked_csr = orig_csr & ~0x1F80u;
+    _mm_setcsr(unmasked_csr);
+    const uint32_t entered = wsg_fp_guard_enter();
+    CHECK((_mm_getcsr() & 0x9FC0u) == 0x9FC0u);
+    wsg_fp_guard_leave(entered);
+    CHECK(_mm_getcsr() == unmasked_csr);
+    _mm_setcsr(orig_csr);
+
+    WsgRtPolicy sub_policy{48000, 1, 0,
+        [](uint32_t, float v, uint32_t) -> int { return v >= 0 && v <= 1; },
+        [](const WsgRtBlock *block, void *) {
+            float *dst = static_cast<float *>(block->out->data);
+            const uint32_t denorm_bits = 1u;
+            std::memcpy(dst, &denorm_bits, sizeof(denorm_bits));
+            return 1;
+        }};
+    coef = 0.5f;
+    uint32_t out_bits = 1u;
+    CHECK(wsg_rt_guard(&b, &sub_policy, &cache, nullptr, nullptr));
+    std::memcpy(&out_bits, &y, sizeof(out_bits));
+    CHECK(out_bits == 0u);
 }
 
 static void test_window() {
@@ -132,6 +157,26 @@ static void test_window() {
         CHECK(processed == start + frames && samples.phase == blocks.phase);
     }
     CHECK(blocks.phase == 10 && blocks.credit() == 0);
+
+    // Default zero-init + advance_quanta across irregular 1..255 block jumps.
+    wsg::WindowStepper<256, 8> qstepper;
+    CHECK(qstepper.phase == 0);
+    using QStage = wsg::Stage<0, 256, 32, 8>;
+    static_assert(QStage::aligned_to(8));
+    unsigned fired = 0;
+    unsigned expected_slice = 0;
+    for (unsigned blk : {1u, 3u, 4u, 7u, 19u, 31u, 64u, 127u, 255u, 1u}) {
+        qstepper.advance_quanta(blk, [&](unsigned, unsigned qbase, unsigned sub, unsigned n, bool complete) {
+            CHECK(QStage::slice_in_span(sub, n) == ((sub == qbase) ? int(qbase / 8) : -1));
+            if (complete) {
+                const int sl = QStage::slice(qbase);
+                CHECK(sl == int(expected_slice));
+                expected_slice = (expected_slice + 1u) % 32u;
+                ++fired;
+            }
+        });
+    }
+    CHECK(fired == 64u && qstepper.phase == 0u);
 }
 
 static void test_companion() {
