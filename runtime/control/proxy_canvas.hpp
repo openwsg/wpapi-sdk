@@ -268,9 +268,16 @@ struct VectorCanvas : Typography {
     }
 
     // Tier 1 float vector polyline (verified LineStrip 'strp').
+    // Automatically segments > 4096 vertices with 1-vertex continuity so long curves never throw.
     void drawPolyline(const float *xy, unsigned count, float width, std::uint32_t rgba) const {
         if (!xy || count < 2u) return;
-        emitVertices(sfwp::graphics::fourcc::kLineStrip, xy, count, width, rgba);
+        unsigned off = 0u;
+        while (off + 1u < count) {
+            const unsigned chunk = std::min(4096u, count - off);
+            emitVertices(sfwp::graphics::fourcc::kLineStrip, xy + 2u * off, chunk, width, rgba);
+            if (off + chunk >= count) break;
+            off += 4095u;
+        }
     }
 
     // Tier 1 high-segment float vector arc (screen-space radians: 0=+X, +pi/2=+Y).
@@ -606,11 +613,19 @@ struct VectorCanvas : Typography {
 
     // Legacy compatibility for custom project_panel.hpp (verify_extensions.py):
     // takes 0xAARRGGBB color and emits TriangleStrip ('trln').
+    // Automatically segments at 4094-vertex even steps (sharing 2 stitch vertices)
+    // to preserve exact triangle-strip winding parity without throwing out_of_range.
     void strip(const float *xy, unsigned count, unsigned argbColor) const {
-        if (count < 3u || count > 4096u) throw std::out_of_range("strip vertex count");
+        if (!xy || count < 3u) return;
         const std::uint32_t rgba =
             ((argbColor & 0x00ffffffu) << 8) | ((argbColor >> 24) & 0xffu);
-        emitVertices(sfwp::graphics::fourcc::kTriangleStrip, xy, count, 1.f, rgba);
+        unsigned off = 0u;
+        while (off + 2u < count) {
+            const unsigned chunk = std::min(4096u, count - off);
+            emitVertices(sfwp::graphics::fourcc::kTriangleStrip, xy + 2u * off, chunk, 1.f, rgba);
+            if (off + chunk >= count) break;
+            off += 4094u;
+        }
     }
 };
 

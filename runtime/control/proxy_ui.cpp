@@ -33,6 +33,21 @@ extern "C" int sfwpPanelPage(void *, int);
 
 namespace sfview {
 
+void syncDpiStateFromSlot(const sfproxy::Slot &slot) noexcept {
+    if (!slot.native) return;
+    auto &n = *slot.native;
+    n.dpiState.actualScaleFactor =
+        sfwp::gui::ViewportTransform::sanitizeScale(static_cast<float>(n.actualScale));
+    n.dpiState.actualScaleKnown = slot.actualScaleKnown;
+    if (std::isfinite(slot.primaryScale) && slot.primaryScale >= 0.25 && slot.primaryScale <= 8.0) {
+        n.dpiState.guiScaleFactor =
+            sfwp::gui::ViewportTransform::sanitizeScale(static_cast<float>(slot.primaryScale));
+        n.dpiState.guiScaleKnown = true;
+    } else {
+        n.dpiState.guiScaleKnown = false;
+    }
+}
+
 sfwp::gui::ViewportTransform makeViewport(const sfbridge::Native &n, float logicalW, float logicalH,
                                           float eventScaleFactor, bool applyOrigin) noexcept {
     const float ox = applyOrigin ? static_cast<float>(n.originX) : 0.f;
@@ -58,8 +73,8 @@ void logicalViewSize(sfproxy::Slot &slot, const char *name, float &outW, float &
         }
         return;
     }
-    if (!name || !*name || !std::strcmp(name, "Primary")) {
-        const auto &cached = n.panel.bounds;
+    if ((!name || !*name || !std::strcmp(name, "Primary")) && n.gui) {
+        const auto &cached = n.gui->panel.bounds;
         if (cached.right > cached.left && cached.bottom > cached.top) {
             outW = float(cached.right - cached.left);
             outH = float(cached.bottom - cached.top);
@@ -119,8 +134,12 @@ ViewSnapshot captureViewSnapshot(const sfproxy::Slot &slot,
     snap.actualScale = n.actualScale;
     snap.primaryActive = (n.primaryView != nullptr);
     snap.remoteMeters = n.remoteMetersActive();
-    for (unsigned i = 0; i < SFWP_PARAMS; ++i) {
-        snap.activeFingerPrimary[i] = n.fingers[0][i].active;
+    if (n.gui) {
+        for (const auto &c : n.gui->contacts[0]) {
+            if (!c.active) continue;
+            if (c.owner >= 0 && c.owner < SFWP_PARAMS) snap.activeFingerPrimary[c.owner] = true;
+            if (c.vertical >= 0 && c.vertical < SFWP_PARAMS) snap.activeFingerPrimary[c.vertical] = true;
+        }
     }
     snap.dpi = n.dpiState;
     snap.telemetry = captureTelemetryRevision(n, vp);
@@ -144,7 +163,8 @@ bool sameRect(const SfRect &a, const SfRect &b) noexcept {
 }
 
 bool samePanel(const sfbridge::Native::PanelCache &cache, const SfRect &r, const SfDrawList &list) noexcept {
-    if (cache.bytes.empty() || !sameRect(cache.bounds, r) || cache.content.count != list.count) return false;
+    if (cache.dirty || cache.bytes.empty() || !sameRect(cache.bounds, r) || cache.content.count != list.count)
+        return false;
     // Compare the visible state, not struct padding or addresses. This also
     // catches changes from automation, A/B, MIDI and scene recall.
     for (unsigned j = 0; j < list.count; j++) {
@@ -273,6 +293,44 @@ void drawDefaultPanel(VectorCanvas &canvas, sfproxy::Slot &slot, const SfRect &r
     }
 }
 
+void buildSafeBackdropStream(std::vector<char> &dst, std::uint32_t sw, std::uint32_t sh) {
+    using namespace sfwp::graphics;
+    const std::uint32_t w = std::clamp<std::uint32_t>(sw ? sw : 480u, 1u, 16384u);
+    const std::uint32_t h = std::clamp<std::uint32_t>(sh ? sh : 320u, 1u, 16384u);
+    Header hdr{};
+    hdr.width = w;
+    hdr.height = h;
+    dst.assign(112u + 92u + 8u, '\0');
+    std::memcpy(dst.data(), &hdr, sizeof(hdr));
+    auto putWord = [&](std::size_t off, std::uint32_t v) noexcept {
+        std::memcpy(dst.data() + off, &v, sizeof(v));
+    };
+    putWord(112u + 0u, fourcc::kDataHere);
+    putWord(112u + 4u, 44u);
+    putWord(112u + 8u, fourcc::kTypeInt16);
+    putWord(112u + 12u, fourcc::kPurposePoint2D);
+    putWord(112u + 16u, 8u);
+    const std::int16_t xy[8] = {
+        0, 0,
+        static_cast<std::int16_t>(w), 0,
+        static_cast<std::int16_t>(w), static_cast<std::int16_t>(h),
+        0, static_cast<std::int16_t>(h),
+    };
+    std::memcpy(dst.data() + 112u + 28u, xy, sizeof(xy));
+    const std::uint32_t paint[12] = {
+        fourcc::kDrawVertices, 48u, fourcc::kPolygon, fourcc::kFloatOne,
+        65535u, 0u, 0xff261b11u, 0u, 0u,
+        fourcc::kFloatOne, fourcc::kFloatOne, fourcc::kFloatOne,
+    };
+    std::memcpy(dst.data() + 112u + 44u, paint, sizeof(paint));
+    putWord(112u + 92u + 0u, fourcc::kEndStream);
+    putWord(112u + 92u + 4u, 8u);
+    const GraphicStreamValidator validator{};
+    if (validator.validate(dst.data(), dst.size(), &hdr, sizeof(hdr), dst.data()) != SF_OK) {
+        dst.clear();
+    }
+}
+
 } // namespace
 
 int clearOutput(sfproxy::Slot &slot, void *out, int rc) {
@@ -284,27 +342,62 @@ int clearOutput(sfproxy::Slot &slot, void *out, int rc) {
 int render(sfproxy::Control &guard, sfproxy::Slot &slot, void *out, const char *name, int only, bool graph) {
     if (!out || (name && *name && std::strcmp(name, "Primary"))) return clearOutput(slot, out, SF_INVALID);
     if (!slot.b.assignBytes || !slot.b.getBytes || !slot.b.getLength) return SF_STATE;
-    sfproxy::flushDirtyCoefs(guard);
     const auto &hooks = customHooks();
     auto &native = *slot.native;
-    if (hooks.isCustomView && !graph) {
-        // The per-control and main panel requests describe the same complete
-        // response. A second request in one host tick can reuse the first.
+    sfview::syncDpiStateFromSlot(slot);
+    if ((hooks.isCustomView || hooks.hasProjectPanel) && !graph) {
+        // Custom/project panels render the complete view; reuse the primary cache slot.
         only = -1;
     }
-    auto &cache = only < 0 ? native.panel : native.control;
-    auto &bytes = graph ? native.graph.bytes : cache.bytes;
+    auto &gui = native.ensureGui();
+    auto &cache = (only < 0 || graph) ? gui.panel : gui.selectControlCache(only);
+    auto &bytes = graph ? gui.graph.bytes : cache.bytes;
+    bool &cacheDirty = graph ? gui.graph.dirty : cache.dirty;
     auto present = [&]() {
         int rc;
         try { rc = slot.b.assignBytes(out, bytes.data(), bytes.size()); }
         catch (...) { return int(SF_INTERNAL); }
         return rc ? clearOutput(slot, out, rc) : int(SF_OK);
     };
-    SfDrawList list{};
-    SfRect r{};
-    SfParams params{};
-    float curve[256]{};
     sfwp::gui::ViewportTransform viewport{};
+    auto fallbackOrClear = [&](int errRc) {
+        cacheDirty = true;
+        if (!bytes.empty()) return present();
+        try {
+            buildSafeBackdropStream(bytes, viewport.surfaceWidth(), viewport.surfaceHeight());
+            if (!bytes.empty()) return present();
+        } catch (...) {
+            bytes.clear();
+        }
+        return clearOutput(slot, out, errRc);
+    };
+
+    struct HeapWorkspace {
+        SfDrawList list{};
+        SfParams params{};
+        float curve[256]{};
+    };
+    std::unique_ptr<HeapWorkspace> nestedScratch;
+    const bool ownScratch = !gui.renderScratchBusy;
+    if (ownScratch) {
+        gui.renderScratchBusy = true;
+    } else {
+        try { nestedScratch = std::make_unique<HeapWorkspace>(); }
+        catch (...) { return fallbackOrClear(SF_INTERNAL); }
+    }
+    struct ScratchScope {
+        bool &busy;
+        bool active;
+        ~ScratchScope() { if (active) busy = false; }
+    } scratchScope{gui.renderScratchBusy, ownScratch};
+
+    SfDrawList &list = ownScratch ? gui.renderListScratch : nestedScratch->list;
+    SfParams &params = ownScratch ? gui.paramsScratch : nestedScratch->params;
+    float (&curve)[256] = ownScratch ? gui.curveScratch : nestedScratch->curve;
+    list.count = 0;
+    params = {};
+
+    SfRect r{};
     sfview::TelemetryRevision currentTelem{};
     if (graph) {
         // The local response is a pure function of SfParams (plus telemetry state).
@@ -313,41 +406,85 @@ int render(sfproxy::Control &guard, sfproxy::Slot &slot, void *out, const char *
         if (rc || params.count > SFWP_PARAMS) return clearOutput(slot, out, rc ? rc : SF_FORMAT);
         r = {0, 0, 160, 480};
         viewport = sfview::makeViewport(native, float(r.right), float(r.bottom), 1.f);
-        const auto snap = sfview::captureViewSnapshot(slot, viewport);
-        currentTelem = snap.telemetry;
-        if (!bytes.empty() && native.graph.control == only &&
-            sameParams(params, native.graph.params) &&
-            native.graph.telemetry == currentTelem)
+        currentTelem = sfview::captureTelemetryRevision(native, viewport);
+        if (!gui.graph.dirty && !bytes.empty() && gui.graph.control == only &&
+            sameParams(params, gui.graph.params) &&
+            gui.graph.telemetry == currentTelem)
             return present();
+        std::memset(curve, 0, sizeof(curve));
         SfBytes target{curve, sizeof(curve), 0};
         rc = only < 0 ? slot.api().WP_GetGraphDataAsGraphicStream(&slot.h, &target)
                       : slot.api().WP_GetGraphDataAsGraphicStreamForControl(&slot.h, only, &target);
         if (rc || target.length != sizeof(curve)) return clearOutput(slot, out, rc ? rc : SF_SIZE);
         for (float value : curve)
             if (!std::isfinite(value)) return clearOutput(slot, out, SF_FORMAT);
+    } else if (hooks.isCustomView) {
+        int rc = slot.api().WP_GetViewRect(&slot.h, &r);
+        if (rc) return clearOutput(slot, out, rc);
+        if (r.left || r.top || r.right < 160 || r.bottom < 64 || r.right > 16384 || r.bottom > 16384)
+            return clearOutput(slot, out, SF_FORMAT);
+        rc = slot.api().WP_UpdateAlgBuf(&slot.h, &params);
+        if (rc || params.count != slot.api().descriptor->count)
+            return clearOutput(slot, out, rc ? rc : SF_FORMAT);
+        viewport = sfview::makeViewport(native, float(r.right), float(r.bottom), 1.f);
+        currentTelem = sfview::captureTelemetryRevision(native, viewport);
+        if (hooks.refresh) {
+            if (native.idleRefreshedPending && native.lastRefreshEpoch == slot.recallEpoch) {
+                native.idleRefreshedPending = false;
+            } else {
+                try {
+                    const bool wasDirty = native.coefsDirty;
+                    hooks.refresh(slot, params);
+                    native.idleRefreshedPending = false;
+                    if (!wasDirty && native.coefsDirty) {
+                        sfproxy::flushDirtyCoefs(guard);
+                        (void)slot.api().WP_UpdateAlgBuf(&slot.h, &params);
+                        currentTelem = sfview::captureTelemetryRevision(native, viewport);
+                    }
+                } catch (...) {
+                    native.idleRefreshedPending = false;
+                    return fallbackOrClear(SF_INTERNAL);
+                }
+            }
+        }
+        if (!cache.dirty && !bytes.empty() &&
+            sameRect(cache.bounds, r) &&
+            cache.telemetry == currentTelem &&
+            cache.page == native.page &&
+            cache.rate == params.rate &&
+            sameParams(cache.frame, params)) {
+            return present();
+        }
     } else {
         int rc = slot.api().WP_GetViewRect(&slot.h, &r);
         if (rc) return clearOutput(slot, out, rc);
-#if __has_include("project_panel.hpp")
+        if (hooks.hasProjectPanel) {
 #ifdef SFWP_VIEW_CAPACITY
-        if (native.page < 0 || sfwpPanelPage(&slot.h, native.page) != native.page)
-            return clearOutput(slot, out, SF_INVALID);
+            if (native.page < 0 || sfwpPanelPage(&slot.h, native.page) != native.page)
+                return clearOutput(slot, out, SF_INVALID);
 #endif
-        rc = slot.api().WP_UpdateAlgBuf(&slot.h, &params);
-        if (rc || params.count != slot.api().descriptor->count) return clearOutput(slot, out, rc ? rc : SF_FORMAT);
-        rc = slot.api().WP_GetDrawInstructions(&slot.h, &list);
-#else
-        rc = only < 0 ? slot.api().WP_GetDrawInstructions(&slot.h, &list)
-                      : slot.api().WP_GetDrawInstructionsForControl(&slot.h, only, &list, name);
-#endif
+            rc = slot.api().WP_UpdateAlgBuf(&slot.h, &params);
+            if (rc || params.count != slot.api().descriptor->count)
+                return clearOutput(slot, out, rc ? rc : SF_FORMAT);
+            rc = slot.api().WP_GetDrawInstructions(&slot.h, &list);
+        } else {
+            rc = only < 0 ? slot.api().WP_GetDrawInstructions(&slot.h, &list)
+                          : slot.api().WP_GetDrawInstructionsForControl(&slot.h, only, &list, name);
+        }
         if (rc) return clearOutput(slot, out, rc);
         if (only >= 0 && !list.count) return clearOutput(slot, out, SF_OK);
         if (!list.count || list.count > SFWP_VIEWS || r.left || r.top ||
             r.right < 160 || r.bottom < 64 || r.right > 16384 || r.bottom > 16384)
             return clearOutput(slot, out, SF_FORMAT);
         viewport = sfview::makeViewport(native, float(r.right), float(r.bottom), 1.f);
-        const auto snap = sfview::captureViewSnapshot(slot, viewport);
-        currentTelem = snap.telemetry;
+        currentTelem = sfview::captureTelemetryRevision(native, viewport);
+        auto fingerActiveOn = [&](int paramIdx) noexcept -> bool {
+            if (!native.gui || paramIdx < 0 || paramIdx >= SFWP_PARAMS) return false;
+            for (const auto &c : native.gui->contacts[0]) {
+                if (c.active && (c.owner == paramIdx || c.vertical == paramIdx)) return true;
+            }
+            return false;
+        };
         for (unsigned i = 0; i < list.count; i++) {
             auto &d = list.items[i];
             const int index = d.control;
@@ -357,8 +494,8 @@ int render(sfproxy::Control &guard, sfproxy::Slot &slot, void *out, const char *
                 d.rect.top < 0 || d.rect.top + 38 > r.bottom)
                 return clearOutput(slot, out, SF_FORMAT);
             d.normalized = std::clamp(d.normalized, 0., 1.);
-            d.highlighted = d.highlighted || snap.drag == index || snap.secondDrag == index ||
-                            snap.activeFingerPrimary[index] || snap.dropTarget == index;
+            d.highlighted = d.highlighted || native.drag == index || native.secondDrag == index ||
+                            fingerActiveOn(index) || native.dropTarget == index;
 #ifdef SFWP_VIEW_CAPACITY
             if (d.vertical >= 0) {
                 const int j = d.vertical;
@@ -369,36 +506,20 @@ int render(sfproxy::Control &guard, sfproxy::Slot &slot, void *out, const char *
                     d.rect.right - d.rect.left < 96)
                     return clearOutput(slot, out, SF_FORMAT);
                 d.verticalPosition = std::clamp(d.verticalPosition, 0., 1.);
-                d.highlighted = d.highlighted || snap.secondDrag == j || snap.drag == j ||
-                                snap.activeFingerPrimary[j] || snap.dropTarget == j;
+                d.highlighted = d.highlighted || native.secondDrag == j || native.drag == j ||
+                                fingerActiveOn(j) || native.dropTarget == j;
             }
 #endif
         }
-        const bool telemUnchanged = cache.telemetry == currentTelem;
-#if __has_include("project_panel.hpp")
-#ifdef SFWP_CUSTOM_VIEW
-        if (hooks.refresh) {
-            try {
-                hooks.refresh(slot, params);
-                if (native.coefsDirty) {
-                    sfproxy::flushDirtyCoefs(guard);
-                    (void)slot.api().WP_UpdateAlgBuf(&slot.h, &params);
-                }
-            } catch (...) {
-                bytes.clear();
-                return clearOutput(slot, out, SF_INTERNAL);
-            }
+        const bool telemUnchanged = (cache.telemetry == currentTelem);
+        if (hooks.hasProjectPanel) {
+            if (telemUnchanged && cache.page == native.page && cache.rate == params.rate &&
+                samePanel(cache, r, list))
+                return present();
+        } else {
+            if (telemUnchanged && (only < 0 || cache.control == only) && samePanel(cache, r, list))
+                return present();
         }
-        if (!sameParams(cache.frame, params) || !telemUnchanged) cache.bytes.clear();
-#endif
-        if (telemUnchanged &&
-            (only < 0 ? native.panelPage : native.controlPage) == native.page &&
-            (only < 0 ? native.panelRate : native.controlRate) == params.rate &&
-            samePanel(cache, r, list))
-            return present();
-#else
-        if (telemUnchanged && samePanel(cache, r, list)) return present();
-#endif
     }
     try {
         HMODULE lib = slot.native->lib;
@@ -420,11 +541,7 @@ int render(sfproxy::Control &guard, sfproxy::Slot &slot, void *out, const char *
             if (!graph && hooks.isCustomView && hooks.paintCustom) {
                 hooks.paintCustom(canvas, params, slot);
             } else if (!graph && hooks.hasProjectPanel && hooks.paintPanel) {
-#if __has_include("project_panel.hpp")
                 hooks.paintPanel(canvas, params, list, native.page);
-#else
-                hooks.paintPanel(canvas, params, list, 0);
-#endif
             } else {
                 drawDefaultPanel(canvas, slot, r, list, curve, only, graph);
             }
@@ -432,11 +549,12 @@ int render(sfproxy::Control &guard, sfproxy::Slot &slot, void *out, const char *
         const auto size = slot.b.getLength(mem.data);
         auto ptr = sfwp::graphics::validStreamSize(size) ? static_cast<const char *>(slot.b.getBytes(mem.data)) : nullptr;
         if (!sfwp::host::validBytes(ptr, size)) {
-            bytes.clear();
-            return clearOutput(slot, out, SF_FORMAT);
+            return fallbackOrClear(SF_FORMAT);
         }
-        // Atomic validation into a candidate buffer before publishing to cache or host.
-        std::vector<char> candidate(ptr, ptr + size);
+        // Atomic validation into a reusable scratch buffer before publishing to cache or host.
+        std::vector<char> localCandidate;
+        std::vector<char> &candidate = ownScratch ? gui.streamScratch : localCandidate;
+        candidate.assign(ptr, ptr + size);
         sfwp::graphics::ValidationPolicy policy{};
 #ifdef SFWP_HAS_TIER2_ASSETS
         if constexpr (std::size(sfwp_tier2::kAllowedNamedAssets) > 0) {
@@ -447,45 +565,53 @@ int render(sfproxy::Control &guard, sfproxy::Slot &slot, void *out, const char *
         const sfwp::graphics::GraphicStreamValidator validator{policy};
         const int validation = validator.validate(candidate.data(), size, &header, sizeof(header), candidate.data());
         if (validation != SF_OK) {
-            bytes.clear();
-            return clearOutput(slot, out, validation);
+            return fallbackOrClear(validation);
         }
         bytes.swap(candidate);
-        // Publish only completed streams. Failure must never associate new
-        // content with the previous stream or leave stale pixels in the host.
+        cacheDirty = false;
+        // Publish only completed streams. Failure never overwrites the last valid stream.
         if (graph) {
-            native.graph.params = params;
-            native.graph.control = only;
-            native.graph.telemetry = currentTelem;
+            gui.graph.params = params;
+            gui.graph.control = only;
+            gui.graph.telemetry = currentTelem;
         } else {
             cache.bounds = r;
-            cache.content = list;
-#ifdef SFWP_CUSTOM_VIEW
-            cache.frame = params;
-#endif
-#if __has_include("project_panel.hpp")
-            (only < 0 ? native.panelPage : native.controlPage) = native.page;
-            (only < 0 ? native.panelRate : native.controlRate) = params.rate;
-#endif
+            cache.control = only;
+            if (hooks.isCustomView) {
+                cache.frame = params;
+            } else {
+                cache.content = list;
+            }
+            cache.page = native.page;
+            cache.rate = params.rate;
             cache.telemetry = currentTelem;
         }
         return present();
     } catch (...) {
-        bytes.clear();
-        return clearOutput(slot, out, SF_INTERNAL);
+        return fallbackOrClear(SF_INTERNAL);
     }
 }
 
 void releaseCaches(sfbridge::Native &n) noexcept {
+    if (!n.gui) return;
     // Free even large retained capacities on close, including dispose without deactivate.
-    std::vector<char>().swap(n.panel.bytes);
-    std::vector<char>().swap(n.control.bytes);
-    std::vector<char>().swap(n.graph.bytes);
+    std::vector<char>().swap(n.gui->panel.bytes);
+    n.gui->panel.dirty = true;
+    for (auto &slot : n.gui->controlSlots) {
+        std::vector<char>().swap(slot.bytes);
+        slot.dirty = true;
+        slot.control = -1;
+    }
+    std::vector<char>().swap(n.gui->graph.bytes);
+    n.gui->graph.dirty = true;
+    std::vector<char>().swap(n.gui->streamScratch);
 }
 
 void activate(sfproxy::Control &access, void *target, int x, int y) {
     auto &n = *access.slot->native;
-    if (n.primaryView == target && n.originX == x && n.originY == y) return;
+    n.originX = x;
+    n.originY = y;
+    if (n.primaryView == target) return;
     sfproxy::endGestures(access);
     n.resetPrimaryInput();
     releaseCaches(n);
@@ -594,6 +720,7 @@ API WP_DisposeGUI(void *key) {
         sfpanel::releaseCaches(n);
         n.resetPrimaryInput();
         for (auto &contact : n.fingers[1]) contact = {};
+        n.gui.reset();
         return SF_OK;
     });
 }

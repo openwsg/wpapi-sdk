@@ -20,13 +20,7 @@
 #include "gui/viewport_transform.hpp"
 #include "native/wsg_memory.h"
 #include "profile.inc"
-#if __has_include("project_view.hpp")
-#include "project_view.hpp"
-#define SFWP_CUSTOM_VIEW
-static_assert(ProjectView::refreshHz>=1 && ProjectView::refreshHz<=120,"unsupported view refresh rate");
-static_assert(noexcept(std::declval<ProjectView&>().detach()),"ProjectView::detach() must be noexcept");
-extern "C" int sfwpLearnControl(void*,int,int);
-#endif
+struct ProjectView;
 extern "C" const SfApi* sfwpInternalTable(uint32_t,uint32_t);
 extern "C" int sfwpCommitControls(void*,const sfwp::controls::Change*,unsigned);
 extern "C" uint32_t sfwpTelemetrySegments(int32_t*,int32_t*,int32_t*,int32_t*,uint32_t) noexcept;
@@ -199,6 +193,11 @@ inline std::string root(){
     return out;
 }
 struct EventDetails {
+    static constexpr uint32_t kModShift = 1u << 0;
+    static constexpr uint32_t kModCtrl  = 1u << 1;
+    static constexpr uint32_t kModAlt   = 1u << 2;
+    static constexpr uint32_t kModSuper = 1u << 3;
+
     float eventScale=0.f;
     int button=0;
     int clickCount=1;
@@ -624,19 +623,129 @@ struct Native {
         double position=0,x=0,y=0;
     };
     struct Contact { uint32_t id=0;bool active=false;SfRect rect{};int vertical=-1,owner=-1;Anchor origin{}; };
-    Contact fingers[2][SFWP_PARAMS]{};
+    struct PanelCache {
+        SfRect bounds{};
+        SfParams frame{};
+        SfDrawList content{};
+        sfview::TelemetryRevision telemetry{};
+        int page=-1;
+        uint32_t rate=0;
+        int control=-1;
+        uint64_t lruTick=0;
+        bool dirty=true;
+        std::vector<char> bytes;
+    };
+    struct GraphCache {
+        SfParams params{};
+        int control=-1;
+        sfview::TelemetryRevision telemetry{};
+        bool dirty=true;
+        std::vector<char> bytes;
+    };
+    struct GuiRuntimeState {
+        static constexpr unsigned kMaxTouchContacts=32u;
+        static constexpr unsigned kControlCacheSlots=4u;
+        Contact contacts[2][kMaxTouchContacts]{};
+        PanelCache panel{};
+        PanelCache controlSlots[kControlCacheSlots]{};
+        uint64_t controlClock=0;
+        GraphCache graph{};
+        SfDrawList renderListScratch{};
+        SfDrawList inputListScratch{};
+        SfParams paramsScratch{};
+        float curveScratch[256]{};
+        alignas(8) unsigned char touchPacketScratch[72*128]{};
+        std::vector<char> streamScratch{};
+        bool renderScratchBusy=false;
+        float lastMouseX=0.f,lastMouseY=0.f;
+        bool hasLastMouse=false;
+        uint64_t lastTouchDownMs=0;
+        float lastTouchDownX=0.f,lastTouchDownY=0.f;
+        uint64_t lastRefreshEpoch=UINT64_MAX;
+        bool refreshedFromIdle=false;
+        bool hasRefreshedOnce=false;
+
+        PanelCache &selectControlCache(int controlId) noexcept {
+            for(auto &slot:controlSlots){
+                if(slot.control==controlId && !slot.bytes.empty()){
+                    slot.lruTick=++controlClock;
+                    return slot;
+                }
+            }
+            PanelCache *victim=&controlSlots[0];
+            for(auto &slot:controlSlots){
+                if(slot.bytes.empty()){
+                    victim=&slot;
+                    break;
+                }
+                if(slot.lruTick<victim->lruTick)victim=&slot;
+            }
+            if(victim->control!=controlId){
+                victim->control=controlId;
+                victim->dirty=true;
+            }
+            victim->lruTick=++controlClock;
+            return *victim;
+        }
+    };
+    struct FingerSpan {
+        Contact *first=nullptr;
+        Contact *last=nullptr;
+        Contact *begin() const noexcept {return first;}
+        Contact *end() const noexcept {return last;}
+        Contact &operator[](std::size_t idx) const noexcept {return first[idx];}
+    };
+    struct FingersAccessor {
+        std::unique_ptr<GuiRuntimeState> *owner=nullptr;
+        FingerSpan operator[](std::size_t viewIdx) noexcept {
+            if(!owner || !*owner || viewIdx>=2u)return {};
+            auto *arr=(*owner)->contacts[viewIdx];
+            return {arr,arr+GuiRuntimeState::kMaxTouchContacts};
+        }
+        FingerSpan operator[](std::size_t viewIdx) const noexcept {
+            if(!owner || !*owner || viewIdx>=2u)return {};
+            auto *arr=(*owner)->contacts[viewIdx];
+            return {arr,arr+GuiRuntimeState::kMaxTouchContacts};
+        }
+    };
+    struct CustomViewLifecycle {
+        using CreateFn=void *(*)();
+        using DestroyFn=void (*)(void *) noexcept;
+        using DetachFn=void (*)(void *) noexcept;
+        CreateFn create=nullptr;
+        DestroyFn destroy=nullptr;
+        DetachFn detach=nullptr;
+    };
+    static CustomViewLifecycle &customViewOps() noexcept {
+        static CustomViewLifecycle ops{};
+        return ops;
+    }
+    struct CustomViewOwner {
+        void *ptr=nullptr;
+        CustomViewOwner():ptr(customViewOps().create?customViewOps().create():nullptr){}
+        ~CustomViewOwner(){
+            if(ptr && customViewOps().destroy)customViewOps().destroy(ptr);
+        }
+        CustomViewOwner(const CustomViewOwner &)=delete;
+        CustomViewOwner &operator=(const CustomViewOwner &)=delete;
+        void detach() noexcept {
+            if(ptr && customViewOps().detach)customViewOps().detach(ptr);
+        }
+        static ProjectView &bind(void *p) noexcept {
+            alignas(64) static unsigned char fallback[64]{};
+            return *reinterpret_cast<ProjectView *>(p?p:static_cast<void *>(fallback));
+        }
+    };
+    std::unique_ptr<GuiRuntimeState> gui{};
+    FingersAccessor fingers{&gui};
     int dropSource=-1,dropTarget=-1;
     int drag=-1,secondDrag=-1;
     SfRect dragRect{};
     Anchor dragOrigin{};
-#if __has_include("project_panel.hpp")
     int page=0;
-    int panelPage=-1,controlPage=-1;
-    uint32_t panelRate=0,controlRate=0;
-#ifdef SFWP_CUSTOM_VIEW
-    ProjectView view;
-#endif
-#endif
+    CustomViewOwner customViewOwner{};
+    void *customView=customViewOwner.ptr;
+    ProjectView &view=CustomViewOwner::bind(customView);
     int focus=0,selected=-1;
     int originX=0,originY=0;
     double actualScale=1.0;
@@ -645,38 +754,35 @@ struct Native {
     float viewLogicalW=0.f,viewLogicalH=0.f;
     void *primaryView=nullptr;
     int routes[3][2]{};
-    // Slot serializes control calls. Each cache owns a *copy* of an entire
-    // self-contained stream; never retain host buffers or share between slots.
-    struct PanelCache {
-        SfRect bounds{};
-#ifdef SFWP_CUSTOM_VIEW
-        SfParams frame{};
-#endif
-        SfDrawList content{};
-        sfview::TelemetryRevision telemetry{};
-        std::vector<char> bytes;
-    } panel,control;
-    struct GraphCache {
-        SfParams params{};
-        int control=-1;
-        sfview::TelemetryRevision telemetry{};
-        std::vector<char> bytes;
-    } graph;
+    uint64_t lastRefreshEpoch=UINT64_MAX;
+    bool idleRefreshedPending=false;
+    bool hasRefreshedOnce=false;
+    GuiRuntimeState &ensureGui(){
+        if(!gui)gui=std::make_unique<GuiRuntimeState>();
+        return *gui;
+    }
+    void markRefreshedFromIdle(uint64_t epoch) noexcept {
+        idleRefreshedPending=true;
+        hasRefreshedOnce=true;
+        lastRefreshEpoch=epoch;
+    }
     void invalidateViews() noexcept {
-        panel.bytes.clear();
-        control.bytes.clear();
-        graph.bytes.clear();
+        if(!gui)return;
+        gui->panel.dirty=true;
+        for(auto &c:gui->controlSlots)c.dirty=true;
+        gui->graph.dirty=true;
     }
     void releaseCapture() noexcept {
         drag=dropTarget=dropSource=-1;
         secondDrag=-1;
         dragRect={};dragOrigin={};
-        for(auto &contact:fingers[0])contact={};
+        if(gui){
+            for(auto &contact:gui->contacts[0])contact={};
+            gui->hasLastMouse=false;
+        }
     }
     void resetPrimaryInput() noexcept {
-#ifdef SFWP_CUSTOM_VIEW
-        view.detach();
-#endif
+        customViewOwner.detach();
         releaseCapture();
         primaryView=nullptr;selected=-1;
         focus=originX=originY=0;

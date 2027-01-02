@@ -38,6 +38,7 @@ struct ViewSnapshot {
     TelemetryRevision telemetry{};
 };
 
+void syncDpiStateFromSlot(const sfproxy::Slot &slot) noexcept;
 sfwp::gui::ViewportTransform makeViewport(const sfbridge::Native &n,
                                           float logicalW, float logicalH,
                                           float eventScaleFactor = 0.f,
@@ -65,12 +66,15 @@ namespace sfpanel {
 // Compile-time author panel bridge populated once by proxy_ui.inc (inside lab.cpp)
 // when project_panel.hpp / project_view.hpp exist, and default-disabled otherwise.
 struct CustomPanelHooks {
+    using CreateViewFn = void *(*)();
+    using DestroyViewFn = void (*)(void *) noexcept;
+    using DetachViewFn = void (*)(void *) noexcept;
     using RefreshFn = void (*)(sfproxy::Slot &, const SfParams &);
     using PaintCustomFn = void (*)(const VectorCanvas &, const SfParams &, sfproxy::Slot &);
     using PaintPanelFn = void (*)(const VectorCanvas &, const SfParams &, const SfDrawList &, int);
     using PointerFn = int (*)(sfproxy::Control &, float, float, int, const sfbridge::EventDetails &);
     using HoverFn = int (*)(sfproxy::Control &, float, float, const sfbridge::EventDetails &);
-    using TouchPointerFn = int (*)(sfproxy::Control &, float, float, int);
+    using TouchPointerFn = int (*)(sfproxy::Control &, float, float, int, const sfbridge::EventDetails &);
     using WheelFn = int (*)(sfproxy::Control &, float, float, int, const sfbridge::EventDetails &);
     using KeyFn = int (*)(sfproxy::Control &, int, char, std::uint32_t);
 
@@ -81,6 +85,9 @@ struct CustomPanelHooks {
     bool hasKeyEx = false;
     uint32_t refreshHz = 30u;
 
+    CreateViewFn createView = nullptr;
+    DestroyViewFn destroyView = nullptr;
+    DetachViewFn detachView = nullptr;
     RefreshFn refresh = nullptr;
     PaintCustomFn paintCustom = nullptr;
     PaintPanelFn paintPanel = nullptr;

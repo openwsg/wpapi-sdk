@@ -42,6 +42,8 @@ struct DpiNegotiationState {
     float guiScaleFactor = 1.f;
     float actualScaleFactor = 1.f;
     float eventScaleFactor = 1.f;
+    bool actualScaleKnown = false;
+    bool guiScaleKnown = false;
     bool hostEventsPreScaled = false;
     ScaleMode scalingMode = ScaleMode::ModeA_HostVectorRaster;
     std::uint32_t lastDpiChangeCount = 0;
@@ -59,7 +61,27 @@ struct DpiNegotiationState {
         return scalingMode;
     }
 
+    void setActualScale(float nextActual) noexcept {
+        const float a = sanitize(nextActual);
+        if (!actualScaleKnown || a != actualScaleFactor) {
+            actualScaleFactor = a;
+            actualScaleKnown = true;
+            ++lastDpiChangeCount;
+        }
+    }
+
+    void setGuiScale(float nextGui) noexcept {
+        const float g = sanitize(nextGui);
+        if (!guiScaleKnown || g != guiScaleFactor) {
+            guiScaleFactor = g;
+            guiScaleKnown = true;
+            ++lastDpiChangeCount;
+        }
+    }
+
     float effectiveHostScale() const noexcept {
+        if (actualScaleKnown) return sanitize(actualScaleFactor);
+        if (guiScaleKnown) return sanitize(guiScaleFactor);
         const float actual = sanitize(actualScaleFactor);
         if (actual != 1.f) return actual;
         const float gui = sanitize(guiScaleFactor);

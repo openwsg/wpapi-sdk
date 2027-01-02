@@ -1,4 +1,5 @@
 #pragma once
+#include "sfwp/graphic_stream.hpp"
 
 // Native V17 text is embedded in a bounded frame. The caller owns neither
 // a bitmap resource nor a font handle. No desktop, DC or OS DPI override.
@@ -26,19 +27,12 @@ struct Typography {
         dataBytes(sfbridge::resolve<DataBytes>(lib,"?DataHere@WCGraphicStreamBinaryWriter@" SF_GS_TAG "@@QEAAAEAV12@PEBC_KH@Z")),
         panelWidth(w),panelHeight(h),stream(out){}
     static const char *resourceUrl(size_t &length)noexcept{
-        static SRWLOCK urlLock=SRWLOCK_INIT;
-        static char cached[512]{};
-        static size_t cachedLen=0;
-        static bool ready=false;
-        AcquireSRWLockShared(&urlLock);
-        if(ready){
-            length=cachedLen;
-            ReleaseSRWLockShared(&urlLock);
-            return cached;
-        }
-        ReleaseSRWLockShared(&urlLock);
-        AcquireSRWLockExclusive(&urlLock);
-        if(!ready){
+        struct CachedUrl {
+            char data[1025]{};
+            size_t len=0;
+        };
+        static const CachedUrl kUrl=[]()noexcept->CachedUrl{
+            CachedUrl res{};
 #if defined(SF_BUNDLE_NAME)
             const char *fallback=SF_BUNDLE_NAME;
 #elif defined(SF_PLUGIN_NAME)
@@ -47,47 +41,26 @@ struct Typography {
             const char *fallback="Plugin.bundle";
 #endif
             size_t outLen=std::strlen(fallback);
-            bool fallbackOk=(outLen>0 && outLen<sizeof(cached));
-            for(size_t i=0;fallbackOk && i<outLen;++i){
-                const unsigned char c=static_cast<unsigned char>(fallback[i]);
-                if(c<32 || c>126)fallbackOk=false;
-            }
-            if(!fallbackOk || std::strcmp(fallback,".bundle")==0){
+            if(outLen==0 || outLen>=sizeof(res.data) || std::strcmp(fallback,".bundle")==0 ||
+               !sfwp::graphics::validUtf8Text(fallback,outLen)){
                 fallback="Plugin.bundle";
                 outLen=std::strlen(fallback);
             }
-            std::memcpy(cached,fallback,outLen+1);
-            HMODULE self=nullptr;
-            char buf[512]{};
-            DWORD got=0;
-            if(GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                  reinterpret_cast<LPCSTR>(&Typography::resourceUrl),&self) && self){
-                got=GetModuleFileNameA(self,buf,sizeof(buf)-1);
-            }
-            bool asciiOk=(got>0 && got<480);
-            for(DWORD i=0;asciiOk && i<got;++i){
-                const unsigned char c=static_cast<unsigned char>(buf[i]);
-                if(c<32 || c>126)asciiOk=false;
-            }
-            if(asciiOk){
-                int slashes=0;
-                size_t cut=got;
-                while(cut>0 && slashes<3){
-                    --cut;
-                    if(buf[cut]=='\\' || buf[cut]=='/')++slashes;
+            std::memcpy(res.data,fallback,outLen+1);
+            try{
+                const std::string folder=sfbridge::root();
+                if(!folder.empty() && folder.size()<sizeof(res.data) &&
+                   sfwp::graphics::validUtf8Text(folder.data(),folder.size())){
+                    std::memcpy(res.data,folder.data(),folder.size());
+                    res.data[folder.size()]='\0';
+                    outLen=folder.size();
                 }
-                if(slashes==3 && cut>0 && cut<sizeof(cached)){
-                    std::memcpy(cached,buf,cut);
-                    cached[cut]='\0';
-                    outLen=cut;
-                }
-            }
-            cachedLen=outLen;
-            ready=true;
-        }
-        length=cachedLen;
-        ReleaseSRWLockExclusive(&urlLock);
-        return cached;
+            }catch(...){}
+            res.len=outLen;
+            return res;
+        }();
+        length=kUrl.len;
+        return kUrl.data;
     }
     void emitResourceUrlOnce()const{
         if(rurlEmitted || !dataBytes)return;

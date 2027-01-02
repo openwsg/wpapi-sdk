@@ -1,5 +1,6 @@
 // Standalone: g++ -std=c++17 -Iinclude tests/test_control_quality.cpp -o test_control_quality
 #include "gui/control_renderer.hpp"
+#include "gui/viewport_transform.hpp"
 #include "sfwp/automation.hpp"
 #include "sfwp/block.hpp"
 #include "sfwp/graphic_stream.hpp"
@@ -65,19 +66,22 @@ static void test_serialization() {
         stream.erase(stream.end() - 3); // truncated paint before an intact trailer
         check(validateStream() == SF_FORMAT);
     }
-    // 19,999 x 200 bytes + 80 bytes of RURL records + header and trailer.
+    // 59,999 x 200 bytes + 80 bytes of RURL records + header (112) and trailer (8) == 12,000,000 bytes.
+    check(ValidationPolicy{}.maxCommands == 65536u &&
+          ValidationPolicy{}.maxStreamBytes == 12000000ull &&
+          validStreamSize(12000000ull) && !validStreamSize(12000001ull));
     stream = header;
-    stream.reserve(1000001);
+    stream.reserve(3000002);
     auto addUrl = [&](unsigned length) {
         stream.insert(stream.end(), {kDataHere, 28 + length, kTypeChar, kPurposeResourceUrl, length, 0, 0});
         stream.insert(stream.end(), length / 4, 0x41414141);
     };
-    for (unsigned i = 0; i < 19999; ++i) addUrl(172);
+    for (unsigned i = 0; i < 59999; ++i) addUrl(172);
     const auto last = stream.size();
     addUrl(52);
     stream.insert(stream.end(), {kEndStream, 8});
-    policy.maxCommands = 20000;
-    check(stream.size() * 4 == 4000000 && validateStream() == SF_OK);
+    policy.maxCommands = 60000;
+    check(stream.size() * 4 == kMaxGraphicStreamBytes && validateStream() == SF_OK);
     --policy.maxCommands;
     check(validateStream() == SF_FORMAT);
     ++policy.maxCommands;
@@ -85,6 +89,40 @@ static void test_serialization() {
     addUrl(56);
     stream.insert(stream.end(), {kEndStream, 8});
     check(validateStream() == SF_FORMAT);
+
+    // UTF-8 Windows installation path in RURL (e.g. Chinese directory) must validate cleanly.
+    {
+        const char utf8Url[] = "D:\\Audio\\\xe5\xbc\xa0\xe4\xbc\x9f\\Plug-Ins V17\\ProQ4.bundle";
+        const unsigned urlLen = static_cast<unsigned>(sizeof(utf8Url) - 1u);
+        const unsigned padded = (urlLen + 3u) & ~3u;
+        stream = header;
+        stream.insert(stream.end(), {kDataHere, 28u + padded, kTypeChar, kPurposeResourceUrl, urlLen, 0, 0});
+        const size_t payloadOff = stream.size();
+        stream.insert(stream.end(), padded / 4u, 0u);
+        std::memcpy(reinterpret_cast<char *>(stream.data() + payloadOff), utf8Url, urlLen);
+        stream.insert(stream.end(), {kEndStream, 8});
+        policy = ValidationPolicy{};
+        check(validateStream() == SF_OK);
+        // Invalid UTF-8 continuation byte must still be rejected.
+        reinterpret_cast<unsigned char *>(stream.data() + payloadOff)[0] = 0xffu;
+        check(validateStream() == SF_FORMAT);
+    }
+
+    // Dual-monitor DPI fallback (200% -> 100%) must not stay stuck at 2.0f when actualScale returns to 1.0f.
+    {
+        sfwp::gui::DpiNegotiationState dpi{};
+        dpi.recordDpiChange(2.0f, 1.0f);
+        dpi.setGuiScale(2.0f);
+        check(dpi.effectiveHostScale() == 2.0f);
+        dpi.setActualScale(2.0f);
+        check(dpi.effectiveHostScale() == 2.0f);
+        dpi.setActualScale(1.0f);
+        check(dpi.effectiveHostScale() == 1.0f);
+        sfwp::gui::DpiNegotiationState guiOnly{};
+        guiOnly.recordDpiChange(2.0f, 1.0f);
+        guiOnly.setGuiScale(1.0f);
+        check(guiOnly.effectiveHostScale() == 1.0f);
+    }
 }
 
 static void test_lanes_and_header() {
