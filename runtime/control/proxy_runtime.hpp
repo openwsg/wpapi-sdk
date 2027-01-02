@@ -4,6 +4,8 @@
 #endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <cstdio>
@@ -100,9 +102,40 @@ struct TelemetryRevision {
 };
 } // namespace sfview
 
+namespace sfproxy {
+bool isProcessTerminating() noexcept;
+} // namespace sfproxy
+
 namespace sfbridge {
 inline constexpr unsigned outputCapacity=sfproject::maxOutputs;
 using MeterValues=sfwp::meter::Values<outputCapacity>;
+inline std::atomic<uint64_t> &coefBackoffClockBiasMs() noexcept {
+    static std::atomic<uint64_t> bias{0};
+    return bias;
+}
+inline uint64_t monotonicMs() noexcept {
+    const uint64_t extra=coefBackoffClockBiasMs().load(std::memory_order_relaxed);
+#ifdef _WIN32
+    return uint64_t(GetTickCount64())+extra;
+#else
+    using namespace std::chrono;
+    return uint64_t(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count())+extra;
+#endif
+}
+inline bool callableAddressAlive(const void *fn) noexcept {
+    if(!fn || sfproxy::isProcessTerminating())return false;
+#ifdef _WIN32
+    MEMORY_BASIC_INFORMATION mbi{};
+    if(VirtualQuery(fn,&mbi,sizeof(mbi))!=sizeof(mbi))return false;
+    if(mbi.State!=MEM_COMMIT)return false;
+    if(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))return false;
+    constexpr DWORD kExecMask=PAGE_EXECUTE | PAGE_EXECUTE_READ |
+                              PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    return (mbi.Protect & kExecMask)!=0;
+#else
+    return true;
+#endif
+}
 template<typename T>
 T tryResolve(HMODULE module,const char *name) noexcept {
     FARPROC address=module && name?GetProcAddress(module,name):nullptr;
@@ -133,7 +166,9 @@ struct Object {
         if(pos+sizeof(T)>sizeof(data))throw std::out_of_range("runtime member");
         return sfwp::host::load<T>(data+pos);
     }
-    ~Object(){if(destroy)destroy(data);}
+    ~Object(){
+        if(destroy && callableAddressAlive(reinterpret_cast<const void*>(destroy)))destroy(data);
+    }
 };
 inline uint32_t code(const char *s) noexcept {
     uint32_t value=0;
@@ -178,7 +213,7 @@ struct EventDetails {
 };
 struct Native {
     HMODULE lib=nullptr;
-    Object path,container,component,manager,request;
+    Object request;
     std::string kernel,processor,entry,family;
     int32_t stateWords=0;
     int32_t coefficientWords=int32_t(sizeof(SfParams)/4);
@@ -316,16 +351,49 @@ struct Native {
     uint64_t delayChangeGeneration=0;
     // Guarded by Slot::control. Host callbacks run unlocked and can edit the
     // desired state again before the earlier packet is released.
+    static constexpr uint64_t kCoefOfflineBackoffMs=250u;
     uint64_t desiredCoefRev=0,deliveredCoefRev=0;
+    int32_t deliveredCoefOffset=-1;
+    uint64_t deliveredCoefGen=0;
+    uint64_t coefRetryNotBeforeMs=0;
+    uint64_t coefRetryGen=0,coefRetryReloc=0;
+    bool coefRetryCooldownActive=false;
     bool coefsDirty=false;
+    void clearCoefBackoff() noexcept {
+        coefRetryCooldownActive=false;
+        coefRetryNotBeforeMs=0;
+    }
+    void armCoefBackoff() noexcept {
+        coefRetryCooldownActive=true;
+        coefRetryGen=bindingGeneration;
+        coefRetryReloc=telemetryRelocation;
+        coefRetryNotBeforeMs=monotonicMs()+kCoefOfflineBackoffMs;
+    }
+    bool inCoefBackoff() const noexcept {
+        if(!coefRetryCooldownActive)return false;
+        if(coefRetryGen!=bindingGeneration || coefRetryReloc!=telemetryRelocation)return false;
+        return monotonicMs()<coefRetryNotBeforeMs;
+    }
     void markCoefsDirty() noexcept {
         ++desiredCoefRev;
         coefsDirty=true;
     }
     void deliveredCoefs(uint64_t revision) noexcept {
+        deliveredCoefs(revision,offset,bindingGeneration);
+    }
+    void deliveredCoefs(uint64_t revision,int32_t atOffset,uint64_t atGen) noexcept {
         // Compare age relative to the desired revision, including across wrap.
-        if(desiredCoefRev-revision<desiredCoefRev-deliveredCoefRev)deliveredCoefRev=revision;
-        coefsDirty=desiredCoefRev!=deliveredCoefRev;
+        const uint64_t age=desiredCoefRev-revision;
+        const uint64_t prevAge=desiredCoefRev-deliveredCoefRev;
+        if(age<prevAge || (age==prevAge && (deliveredCoefOffset!=atOffset || deliveredCoefGen!=atGen))){
+            deliveredCoefRev=revision;
+            deliveredCoefOffset=atOffset;
+            deliveredCoefGen=atGen;
+        }
+        coefsDirty=(desiredCoefRev!=deliveredCoefRev) ||
+                   (deliveredCoefOffset!=offset) ||
+                   (deliveredCoefGen!=bindingGeneration);
+        if(!coefsDirty)clearCoefBackoff();
     }
     bool hostDelayNotifyAvailable=false;
     MeterValues meters{};
@@ -383,6 +451,8 @@ struct Native {
     uint64_t spectrumRejectedFrames=0;
     int spectrumLastError=WSG_TELEM_OK;
     std::vector<float> spectrumRta,spectrumBandGr,spectrumDyn;
+    enum class SegmentKind : uint8_t { Unknown=0, Raw, Telem, Compute, Spectrum };
+    SegmentKind segmentKind[kMaxTelemetrySegments]{};
     bool segmentActive[kMaxTelemetrySegments]{};
     uint32_t segmentLastSeq[kMaxTelemetrySegments]{};
     std::vector<uint8_t> rawTelemetry[kMaxTelemetrySegments];
@@ -431,6 +501,7 @@ struct Native {
         computeLastError=WSG_TELEM_OK;
         for(uint32_t i=0;i<kMaxTelemetrySegments;++i){
             rawTelemetry[i].clear();
+            segmentKind[i]=SegmentKind::Unknown;
             segmentActive[i]=false;
             segmentLastSeq[i]=0u;
         }
@@ -521,8 +592,23 @@ struct Native {
         meterBufGeneration=meterBufRelocation=0;
         meterBufAccess=WP17_RW_READ;
     }
-    static void releasePackets(Wp17ExecCallback alloc,int64_t ref,Wp17Buffer *const *bufs,uint32_t count) noexcept {
-        if(!alloc)return;
+    static void releasePackets(Wp17ExecCallback alloc,int64_t ref,Wp17Buffer *const *bufs,uint32_t count,
+                               Wp17Buffer *extraHead=nullptr) noexcept {
+        if(!alloc || !callableAddressAlive(reinterpret_cast<const void*>(alloc)))return;
+        for(uint32_t i=0;i<count && i<kMaxTelemetrySegments;++i){
+            if(bufs[i])bufs[i]->next=nullptr;
+        }
+        if(extraHead){
+            bool inList=false;
+            for(uint32_t i=0;i<count && i<kMaxTelemetrySegments;++i){
+                if(bufs[i]==extraHead){inList=true;break;}
+            }
+            if(!inList){
+                extraHead->next=nullptr;
+                try{(void)alloc(WP17_RELEASE,ref,extraHead,nullptr,nullptr);}
+                catch(...){}
+            }
+        }
         for(uint32_t i=0;i<count && i<kMaxTelemetrySegments;++i){
             if(!bufs[i])continue;
             try{(void)alloc(WP17_RELEASE,ref,bufs[i],nullptr,nullptr);}
@@ -531,7 +617,7 @@ struct Native {
     }
     ~Native(){
         if(meterBufTail)meterBufTail->next=nullptr;
-        releasePackets(meterBufAllocate,meterBufReference,meterBufs,meterBufCount);
+        releasePackets(meterBufAllocate,meterBufReference,meterBufs,meterBufCount,meterBuf);
     }
     struct Anchor {
         sfwp::controls::Action action=sfwp::controls::Action::absolute;
@@ -615,6 +701,7 @@ struct Native {
         coefficientWords=route->coefs;
         mainOnlyFallback=sfwpAllowsMainOnly();
 #endif
+        Object path,container,component,manager;
         path.make(lib,"??0WCStPath@FM@" SF_TAG "@@QEAA@PEBD_N@Z",
                   "??1WCStPath@FM@" SF_TAG "@@UEAA@XZ",folder.c_str(),false);
         if(path.read<int>(8))return false;

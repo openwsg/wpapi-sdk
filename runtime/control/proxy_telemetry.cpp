@@ -29,15 +29,20 @@ API WP_CallProcessSideAlloc(void *key){
         return rc;
     });
 }
+namespace sfproxy {
+int resetAudioBuffersLocked(Slot &s){
+    if(!s.suspend())return SF_STATE;
+    int rc=s.api().WP_SetProcessActive(&s.h,false);
+    if(!rc)rc=s.api().WP_ResetAudioBuffers(&s.h);
+    if(!rc)s.native->invalidateTelemetryReadback();
+    const int resume=s.api().WP_SetProcessActive(&s.h,s.requested && s.prepared);
+    if(resume){s.prepared=false;return resume;}
+    return rc;
+}
+} // namespace sfproxy
 API WP_ResetAudioBuffers(void *key){
     return sfproxy::withSlot(key,[](Slot &s) -> int {
-        if(!s.suspend())return SF_STATE;
-        int rc=s.api().WP_SetProcessActive(&s.h,false);
-        if(!rc)rc=s.api().WP_ResetAudioBuffers(&s.h);
-        if(!rc)s.native->invalidateTelemetryReadback();
-        const int resume=s.api().WP_SetProcessActive(&s.h,s.requested && s.prepared);
-        if(resume){s.prepared=false;return resume;}
-        return rc;
+        return sfproxy::resetAudioBuffersLocked(s);
     });
 }
 API WP_MetersGetInfo(void *key,uint32_t ch,void *out){
@@ -86,13 +91,14 @@ void releaseStaleMeterBuffer(Control &guard){
     if(!n.meterBuf && n.meterBufCount==0u)return;
     const auto oldAlloc=n.meterBufAllocate;
     const auto oldRef=n.meterBufReference;
+    Wp17Buffer *const oldHead=n.meterBuf;
     Wp17Buffer *oldBufs[sfbridge::Native::kMaxTelemetrySegments]{};
     const uint32_t count=n.meterBufCount;
     for(uint32_t i=0;i<count && i<sfbridge::Native::kMaxTelemetrySegments;++i)oldBufs[i]=n.meterBufs[i];
     n.clearMeterBufFields();
     slot.dispatching=true;
     guard.lock.unlock();
-    sfbridge::Native::releasePackets(oldAlloc,oldRef,oldBufs,count);
+    sfbridge::Native::releasePackets(oldAlloc,oldRef,oldBufs,count,oldHead);
     guard.lock.lock();
     slot.dispatching=false;
 }
@@ -193,10 +199,10 @@ API WP_ReadMetersSend(void *key,BufferDescription **dst){
             uint32_t allocatedCount=0u;
             bool staleDetected=false;
             bool allocFailed=false;
-            auto releaseLocal=[&](uint32_t count){
+            auto releaseLocal=[&](uint32_t count,BufferDescription *extraHead){
                 s.dispatching=true;
                 guard.lock.unlock();
-                sfbridge::Native::releasePackets(exec,refId,allocatedList,count);
+                sfbridge::Native::releasePackets(exec,refId,allocatedList,count,extraHead);
                 guard.lock.lock();
                 s.dispatching=false;
             };
@@ -258,7 +264,7 @@ API WP_ReadMetersSend(void *key,BufferDescription **dst){
                 }
             }
             if(allocFailed || !chainHead){
-                if(allocatedCount>0u)releaseLocal(allocatedCount);
+                if(allocatedCount>0u)releaseLocal(allocatedCount,chainHead);
                 n.telemetryStatus=staleDetected
                     ? sfbridge::Native::TelemetryStatus::StaleBinding
                     : sfbridge::Native::TelemetryStatus::AllocRejected;
@@ -322,15 +328,24 @@ API WP_ReadMetersReceive(void *key){
             n.remoteTelemetry.expectedEpoch=expEpoch;
             n.remoteTelemetry.syncClipResets(n.meters,s.b.outputs);
             bool sawEpochErr=false;
-            // A 16-word declaration reserves a WSGC companion, even when its
-            // magic is damaged. All structured frames commit as one sample.
+            // Structured frames share a binding epoch. WSGT + WSGC companion
+            // pairs commit at identical sequence numbers; WSG2 spectrum segments
+            // may advance at an independent monotonic rate under the same epoch.
             bool valid=true,stagedCompute=false;
             uint32_t stagedComputeIdx=0u;
             WsgComputeTelemetryV1 compute{};
-            uint32_t seq=0,epoch=0;
-            auto matches=[&](uint32_t frameSeq,uint32_t frameEpoch){
-                if(seq && (seq!=frameSeq || epoch!=frameEpoch))return false;
-                seq=frameSeq;epoch=frameEpoch;
+            bool hasEpoch=false;
+            uint32_t sharedEpoch=0;
+            uint32_t telemComputeSeq=0;
+            auto matchesEpoch=[&](uint32_t frameEpoch){
+                if(hasEpoch && sharedEpoch!=frameEpoch)return false;
+                hasEpoch=true;sharedEpoch=frameEpoch;
+                return true;
+            };
+            auto matchesCompanion=[&](uint32_t frameSeq,uint32_t frameEpoch){
+                if(!matchesEpoch(frameEpoch))return false;
+                if(telemComputeSeq && telemComputeSeq!=frameSeq)return false;
+                telemComputeSeq=frameSeq;
                 return true;
             };
             auto saveRaw=[&](uint32_t i,const void *data,size_t bytes){
@@ -338,25 +353,30 @@ API WP_ReadMetersReceive(void *key){
                 std::memcpy(n.rawTelemetry[i].data(),data,bytes);
                 ++n.rawTelemetryUpdates;
             };
-            bool stagedTelem=false;
+            using Kind=sfbridge::Native::SegmentKind;
+            bool sawComputeSeg=false;
+            bool stagedTelem=false,staleTelemOnly=false;
             uint32_t stagedTelemIdx=0u;
             WsgTelemetryFrame stagedTelemFrame{};
-            bool stagedSpec=false;
+            bool stagedSpec=false,staleSpecOnly=false;
             uint32_t stagedSpecIdx=0u;
             WsgSpectrumHeader stagedSpecHdr{};
             std::vector<float> stagedRtaBuf,stagedGrBuf,stagedDynBuf;
+            struct StagedRaw { const void *ptr=nullptr; size_t bytes=0; bool present=false; };
+            StagedRaw stagedRaw[sfbridge::Native::kMaxTelemetrySegments]{};
             for(uint32_t i=0;i<n.meterBufCount && i<sfbridge::Native::kMaxTelemetrySegments;++i){
                 const auto *segBuf=n.meterBufs[i];
                 const int32_t words=n.meterBufSpecs[i].words;
                 if(!validMeterBuffer(segBuf,n.meterBufSpecs[i],n.meterBufAccess,n.meterBufReference,n.historyOffset)){
                     valid=false;
-                    if(words==WSG_COMPUTE_WORDS)n.computeLastError=WSG_TELEM_ERR_NULL;
+                    if(n.segmentKind[i]==Kind::Compute || words==WSG_COMPUTE_WORDS)n.computeLastError=WSG_TELEM_ERR_NULL;
                     continue;
                 }
                 const size_t bytes=size_t(words)*4u;
                 const void *srcPtr=segBuf->data;
                 const uint32_t magic=wsg_telemetry_load_u32(srcPtr);
-                if(words==WSG_COMPUTE_WORDS || magic==WSG_COMPUTE_MAGIC){
+                if(magic==WSG_COMPUTE_MAGIC){
+                    sawComputeSeg=true;
                     // The host owns a stable copy between Receive and the next Send.
                     // Only WSGC uses typed word arithmetic; WSGT/WSG2 read bytes.
                     uint32_t aligned[WSG_COMPUTE_WORDS];
@@ -365,9 +385,9 @@ API WP_ReadMetersReceive(void *key){
                         srcPtr=aligned;
                     }
                     int rc=words!=WSG_COMPUTE_WORDS || stagedCompute ? WSG_TELEM_ERR_RANGE :
-                        wsg_compute_read(static_cast<const uint32_t*>(srcPtr),bytes,n.meterPendingEpoch,
+                        wsg_compute_read(static_cast<const uint32_t*>(srcPtr),bytes,expEpoch,
                                          n.segmentLastSeq[i],&compute);
-                    if(rc==WSG_TELEM_OK && !matches(compute.seq,compute.epoch))rc=WSG_TELEM_ERR_STALE_SEQ;
+                    if(rc==WSG_TELEM_OK && !matchesCompanion(compute.seq,compute.epoch))rc=WSG_TELEM_ERR_STALE_SEQ;
                     n.computeLastError=rc;
                     if(rc==WSG_TELEM_OK){
                         stagedCompute=true;
@@ -381,8 +401,8 @@ API WP_ReadMetersReceive(void *key){
                     std::vector<float> rtaBuf,grBuf,dynBuf;
                     try{
                         uint32_t rtaN=0,grN=0,dynN=0;
+                        WsgSpectrumHeader peek{};
                         if(bytes>=sizeof(WsgSpectrumHeader)){
-                            WsgSpectrumHeader peek{};
                             std::memcpy(&peek,srcPtr,sizeof(peek));
                             if(peek.rta_bins<=WSG_SPECTRUM_MAX_RTA_BINS)rtaN=peek.rta_bins;
                             if(peek.band_gr_count<=WSG_SPECTRUM_MAX_BAND_GR)grN=peek.band_gr_count;
@@ -402,14 +422,20 @@ API WP_ReadMetersReceive(void *key){
                             dynBuf.size()!=hdr.spectral_bins)){
                             src=WSG_TELEM_ERR_RANGE;
                         }
+                        if(src==WSG_TELEM_OK && !matchesEpoch(hdr.epoch)){
+                            src=WSG_TELEM_ERR_EPOCH;
+                        }
                         n.spectrumLastError=src;
-                        if(src==WSG_TELEM_OK && !stagedSpec && matches(hdr.seq,hdr.epoch)){
+                        if(src==WSG_TELEM_OK && !stagedSpec){
                             stagedSpec=true;
                             stagedSpecIdx=i;
                             stagedSpecHdr=hdr;
                             stagedRtaBuf.swap(rtaBuf);
                             stagedGrBuf.swap(grBuf);
                             stagedDynBuf.swap(dynBuf);
+                        }else if(src==WSG_TELEM_ERR_STALE_SEQ && !stagedSpec && n.spectrumActive &&
+                                 peek.seq==n.spectrumLastSeq && matchesEpoch(peek.epoch)){
+                            staleSpecOnly=true;
                         }else{
                             valid=false;
                             ++n.spectrumRejectedFrames;
@@ -419,22 +445,58 @@ API WP_ReadMetersReceive(void *key){
                         valid=false;
                         ++n.spectrumRejectedFrames;
                     }
-                }else if(magic==WSG_TELEMETRY_MAGIC || words==WSG_TELEMETRY_WORDS || n.meterBufCount==1u){
+                }else if(magic==WSG_TELEMETRY_MAGIC){
                     WsgTelemetryFrame candidate{};
                     const int rc=wsg_telemetry_read_checked(srcPtr,bytes,expEpoch,n.remoteTelemetry.lastSeq,&candidate);
-                    n.remoteTelemetry.lastError=rc;
-                    if(rc==WSG_TELEM_OK && !stagedTelem && matches(candidate.seq,candidate.epoch)){
+                    int effRc=rc;
+                    if(effRc==WSG_TELEM_OK && !stagedTelem && !matchesCompanion(candidate.seq,candidate.epoch)){
+                        effRc=WSG_TELEM_ERR_STALE_SEQ;
+                    }
+                    n.remoteTelemetry.lastError=effRc;
+                    if(effRc==WSG_TELEM_OK && !stagedTelem){
                         stagedTelem=true;
                         stagedTelemIdx=i;
                         stagedTelemFrame=candidate;
+                    }else if(rc==WSG_TELEM_ERR_STALE_SEQ && !stagedTelem && n.remoteTelemetry.active &&
+                             bytes>=sizeof(WsgTelemetryFrame)){
+                        WsgTelemetryFrame peek{};
+                        std::memcpy(&peek,srcPtr,sizeof(peek));
+                        if(peek.seq==n.remoteTelemetry.lastSeq && matchesEpoch(peek.epoch)){
+                            staleTelemOnly=true;
+                        }else{
+                            valid=false;
+                            ++n.remoteTelemetry.rejectedFrames;
+                        }
                     }else{
                         valid=false;
                         ++n.remoteTelemetry.rejectedFrames;
-                        if(rc==WSG_TELEM_ERR_EPOCH)sawEpochErr=true;
+                        if(effRc==WSG_TELEM_ERR_EPOCH)sawEpochErr=true;
                     }
+                }else if(n.segmentKind[i]==Kind::Compute){
+                    sawComputeSeg=true;
+                    n.computeLastError=WSG_TELEM_ERR_MAGIC;
+                    valid=false;
+                }else if(n.segmentKind[i]==Kind::Spectrum){
+                    n.spectrumLastError=WSG_TELEM_ERR_MAGIC;
+                    ++n.spectrumRejectedFrames;
+                    valid=false;
+                }else if(n.segmentKind[i]==Kind::Telem){
+                    n.remoteTelemetry.lastError=WSG_TELEM_ERR_MAGIC;
+                    ++n.remoteTelemetry.rejectedFrames;
+                    valid=false;
                 }else{
-                    try{saveRaw(i,srcPtr,bytes);}catch(...){valid=false;}
+                    stagedRaw[i]={srcPtr,bytes,true};
                 }
+            }
+            if(valid && sawComputeSeg && staleTelemOnly){
+                valid=false;
+                ++n.remoteTelemetry.rejectedFrames;
+            }
+            if(valid && (staleTelemOnly || staleSpecOnly) && !stagedTelem && !stagedSpec && !stagedCompute){
+                // Both structured segments repeated already-committed frames (no new sample).
+                valid=false;
+                if(staleTelemOnly)++n.remoteTelemetry.rejectedFrames;
+                if(staleSpecOnly)++n.spectrumRejectedFrames;
             }
             // Keep the previous checked pair available to the panel on error.
             if(valid){
@@ -442,21 +504,32 @@ API WP_ReadMetersReceive(void *key){
                     if(stagedCompute)n.rawTelemetry[stagedComputeIdx].reserve(sizeof(compute));
                     const size_t specBytes=stagedSpec?size_t(n.meterBufSpecs[stagedSpecIdx].words)*4u:0u;
                     if(stagedSpec)n.rawTelemetry[stagedSpecIdx].reserve(specBytes);
+                    for(uint32_t i=0;i<n.meterBufCount && i<sfbridge::Native::kMaxTelemetrySegments;++i){
+                        if(stagedRaw[i].present){
+                            saveRaw(i,stagedRaw[i].ptr,stagedRaw[i].bytes);
+                            n.segmentKind[i]=Kind::Raw;
+                            n.segmentActive[i]=true;
+                        }
+                    }
                     if(stagedTelem)saveRaw(stagedTelemIdx,&stagedTelemFrame,sizeof(stagedTelemFrame));
                     if(stagedSpec)saveRaw(stagedSpecIdx,n.meterBufs[stagedSpecIdx]->data,specBytes);
                     if(stagedCompute)saveRaw(stagedComputeIdx,&compute,sizeof(compute));
                 }catch(...){valid=false;}
             }
-            n.segmentsDesynced=!valid && n.meterBufCount>1u;
+            const bool pureStaleRepeat=!valid && (staleTelemOnly || staleSpecOnly) && !sawComputeSeg &&
+                                       !sawEpochErr && !stagedTelem && !stagedSpec;
+            n.segmentsDesynced=!valid && !pureStaleRepeat && n.meterBufCount>1u;
             const bool commitTelem=valid && stagedTelem;
             const bool commitSpec=valid && stagedSpec;
             if(valid && stagedCompute){
+                n.segmentKind[stagedComputeIdx]=Kind::Compute;
                 n.segmentActive[stagedComputeIdx]=true;
                 n.segmentLastSeq[stagedComputeIdx]=compute.seq;
             }
             if(commitTelem){
                 n.remoteTelemetry.commitFrame(stagedTelemFrame);
                 n.remoteTelemetry.applyTo(n.meters,s.b.outputs);
+                n.segmentKind[stagedTelemIdx]=Kind::Telem;
                 n.segmentActive[stagedTelemIdx]=true;
                 n.segmentLastSeq[stagedTelemIdx]=stagedTelemFrame.seq;
             }
@@ -471,6 +544,7 @@ API WP_ReadMetersReceive(void *key){
                     if(stagedSpecHdr.peak[c]>=1.0f)n.spectrumLatchedClipMask|=(1u<<c);
                 }
                 n.spectrumActive=true;
+                n.segmentKind[stagedSpecIdx]=Kind::Spectrum;
                 n.segmentActive[stagedSpecIdx]=true;
                 n.segmentLastSeq[stagedSpecIdx]=stagedSpecHdr.seq;
                 ++n.spectrumAcceptedFrames;
@@ -520,7 +594,13 @@ API WP_SetPluginInfo_int32_t(void *key,uint32_t sel,int32_t value,int64_t index)
         if(s.api().WP_GetPluginInfo_bool(&s.h,SF_ACTIVE,&active,0) || active)return SF_STATE;
         int limit=sel==code("sofs")?s.native->stateWords:s.native->coefficientWords;
         if(value>INT32_MAX-limit)return SF_INVALID;
-        if(sel==code("cofs"))s.native->offset=value;
+        if(sel==code("cofs")){
+            if(value!=s.native->offset){
+                s.native->offset=value;
+                s.native->coefsDirty=true;
+                s.native->clearCoefBackoff();
+            }
+        }
         else if(value!=s.native->historyOffset)s.native->relocateTelemetry(value);
         return SF_OK;
     });

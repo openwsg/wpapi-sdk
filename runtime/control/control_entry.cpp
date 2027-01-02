@@ -17,3 +17,24 @@ static constexpr unsigned defaultDelay = UINT32_MAX;
 #include "plugin_desc.inc"
 #define SFWP_XML_PANEL
 #include "sfwp/host_controls.hpp"
+
+#if defined(_WIN32) && defined(SFWP_PROXY)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+namespace sfproxy {
+void noteProcessTerminating() noexcept;
+} // namespace sfproxy
+extern "C" BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
+    if (fdwReason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(hinstDLL);
+    } else if (fdwReason == DLL_PROCESS_DETACH && lpvReserved != nullptr) {
+        sfproxy::noteProcessTerminating();
+    }
+    return TRUE;
+}
+#endif

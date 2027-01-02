@@ -37,7 +37,7 @@
     "full_build_ver": "17.3.38.123",
     "export_profile": "ordinary_wp",
     "min_major_minor": "17.3",
-    "return_memobj": false,
+    "return_memobj": true,
     "sha256": "a754783a56748e98420f87148a5592228327f5002bc8a6de529e85be21b76f76"
   },
   "17.3.50": {
@@ -61,7 +61,7 @@
     "full_build_ver": "17.4.67.154",
     "export_profile": "ordinary_wp",
     "min_major_minor": "17.4",
-    "return_memobj": false,
+    "return_memobj": true,
     "sha256": "6ff925e726d2ff23653635d9a14aa9f746e8e1efd7baef8b855bbc2c6305e62f"
   }
 }

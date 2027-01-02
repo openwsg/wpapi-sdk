@@ -35,6 +35,7 @@ enum {
     WSG_CUE_LINK_VERSION                    = 1u,
     WSG_CUE_LINK_DEFAULT_LEASE_MS           = 500u,
     WSG_CUE_LINK_DEFAULT_RECEIVER_TIMEOUT_MS = 1500u,
+    WSG_CUE_LINK_MAX_LEASE_MS               = 2000u,
     WSG_CUE_LINK_LABEL_CAPACITY             = 32u,
     WSG_CUE_LINK_MAX_SHAPE                  = 64u,
     WSG_CUE_LINK_SEQ_RING                   = 0x7fffffffu
@@ -176,19 +177,30 @@ static inline int wsg_cue_link_payload_is_valid(const WsgCueLinkPayload *p) {
 static inline void wsg_cue_link_block_init(WsgCueLinkSharedBlock *blk) {
     if (!blk) return;
     memset(blk, 0, sizeof(*blk));
-    blk->magic = (uint32_t)WSG_CUE_LINK_MAGIC;
     blk->version = (uint32_t)WSG_CUE_LINK_VERSION;
     blk->receiver_seq = 2u;
     blk->receiver_seq_commit = 2u;
     blk->seq = 2u;
     blk->seq_commit = 2u;
     blk->lease_ms = (uint32_t)WSG_CUE_LINK_DEFAULT_LEASE_MS;
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&blk->magic, (uint32_t)WSG_CUE_LINK_MAGIC, __ATOMIC_RELEASE);
+#elif defined(_MSC_VER)
+    _InterlockedExchange((volatile long *)&blk->magic, (long)WSG_CUE_LINK_MAGIC);
+#else
+    blk->magic = (uint32_t)WSG_CUE_LINK_MAGIC;
+#endif
 }
 
 static inline int wsg_cue_link_is_lease_alive(uint64_t now_ms, uint64_t hb_ms, uint32_t lease_ms) {
+    uint32_t clamped_lease;
     if (hb_ms == 0u || lease_ms == 0u) return 0;
     if (now_ms < hb_ms) return 0;
-    return (now_ms - hb_ms) <= (uint64_t)lease_ms ? 1 : 0;
+    clamped_lease = lease_ms > (uint32_t)WSG_CUE_LINK_MAX_LEASE_MS
+                        ? (uint32_t)WSG_CUE_LINK_MAX_LEASE_MS
+                        : lease_ms;
+    return (now_ms - hb_ms) <= (uint64_t)clamped_lease ? 1 : 0;
 }
 
 /* Advance committed even non-zero seqlock on {2, 4, ..., 0xfffffffe}, wrapping 0xfffffffe -> 2. */

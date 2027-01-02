@@ -62,6 +62,10 @@ class CueLinkBus {
         return __atomic_compare_exchange_n(&v, &from, to, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 #endif
     }
+    bool uninitialized() const noexcept {
+        Block *p = link_.block;
+        return p && load(p->magic) == 0u;
+    }
     bool valid() const noexcept {
         Block *p = link_.block;
         return p && load(p->magic) == WSG_CUE_LINK_MAGIC && load(p->version) == WSG_CUE_LINK_VERSION;
@@ -102,6 +106,22 @@ class CueLinkBus {
         }
     };
 
+    static constexpr uint64_t kReceiverHbMask = 0x0000FFFFFFFFFFFFull;
+    static uint16_t receiverDigest(uint32_t pid, uint64_t id, uint64_t hb48) noexcept {
+        uint32_t hash = 2166136261u;
+        auto mix = [&](const void *p, size_t n) noexcept {
+            const auto *bytes = static_cast<const unsigned char *>(p);
+            for (size_t i = 0; i < n; ++i) hash = (hash ^ bytes[i]) * 16777619u;
+        };
+        mix(&pid, sizeof(pid));
+        mix(&id, sizeof(id));
+        mix(&hb48, sizeof(hb48));
+        return uint16_t(((hash >> 16) ^ (hash & 0xffffu)) | 0x8000u);
+    }
+    static uint64_t packReceiverHeartbeat(uint32_t pid, uint64_t id, uint64_t now) noexcept {
+        const uint64_t hb48 = now & kReceiverHbMask;
+        return hb48 | (uint64_t(receiverDigest(pid, id, hb48)) << 48);
+    }
     // A preempted writer can still land one store between owns() and store().
     // Digest the private command, never the potentially contaminated shared copy.
     static uint32_t payloadDigest(const WsgCueLinkPayload &payload) noexcept {
@@ -144,13 +164,25 @@ class CueLinkBus {
                 dst.receiver_instance_id = load(b.receiver_instance_id);
                 dst.receiver_heartbeat_ms = load(b.receiver_heartbeat_ms);
             } else {
+                dst.sender_pid = load(b.sender_pid);
+                dst.sender_instance_id = load(b.sender_instance_id);
                 dst.sender_heartbeat_ms = load(b.sender_heartbeat_ms);
                 dst.lease_ms = load(b.lease_ms);
                 payloadCopy(b.payload, dst.payload, nullptr);
                 dst.tail_reserved = load(b.tail_reserved);
             }
             if (load(commit) != s || load(seq) != s) continue;
-            if (receiver) return true;
+            if (receiver) {
+                const uint64_t rawHb = dst.receiver_heartbeat_ms;
+                if (!rawHb && !dst.receiver_pid && !dst.receiver_instance_id) return true;
+                const uint16_t tag = uint16_t(rawHb >> 48);
+                const uint64_t hb48 = rawHb & kReceiverHbMask;
+                if (tag && tag == receiverDigest(dst.receiver_pid, dst.receiver_instance_id, hb48)) {
+                    dst.receiver_heartbeat_ms = hb48;
+                    return true;
+                }
+                return false;
+            }
             if (dst.tail_reserved) {
                 if (dst.tail_reserved == payloadDigest(dst.payload)) return true;
             } else if (s == 2 && !dst.sender_heartbeat_ms) {
@@ -166,6 +198,7 @@ class CueLinkBus {
         payload.source_label[WSG_CUE_LINK_LABEL_CAPACITY - 1] = 0;
         payload.reserved0 = 0;
         if (!valid() || !id || !wsg_cue_link_payload_is_valid(&payload)) return false;
+        if (lease > WSG_CUE_LINK_MAX_LEASE_MS) lease = WSG_CUE_LINK_MAX_LEASE_MS;
         auto &b = *link_.block;
         if (!now) now = nowMs();
         if (!pid) pid = currentPid();
@@ -211,8 +244,10 @@ public:
         if (scope && std::strspn(scope, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-.")
                      != std::strlen(scope)) return false;
         char name[128];
-        int len = std::snprintf(name, sizeof name, "Local\\OpenWSG_CueLink_v1%s%s",
-                                scope && *scope ? "_" : "", scope ? scope : "");
+        int len = (scope && *scope)
+            ? std::snprintf(name, sizeof name, "Local\\OpenWSG_CueLink_v1_%s", scope)
+            : std::snprintf(name, sizeof name, "Local\\OpenWSG_CueLink_v1_pid%lu",
+                            static_cast<unsigned long>(currentPid()));
         if (len < 0 || size_t(len) >= sizeof name) return false;
         link_.mapping = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(Block), name);
         if (!link_.mapping) return false;
@@ -241,15 +276,19 @@ public:
         if (!id || !valid()) return false;
         auto &b = *link_.block;
         if (!now) now = nowMs();
+        const uint32_t rxPid = pid ? pid : currentPid();
         Writer writer{b.receiver_seq, b.receiver_seq_commit, b.receiver_reserved};
         if (!writer.begin(now)) return false;
-        return writer.put(b.receiver_pid, pid ? pid : currentPid()) &&
-               writer.put(b.receiver_instance_id, id) && writer.put(b.receiver_heartbeat_ms, now) &&
+        return writer.put(b.receiver_pid, rxPid) &&
+               writer.put(b.receiver_instance_id, id) &&
+               writer.put(b.receiver_heartbeat_ms, packReceiverHeartbeat(rxPid, id, now)) &&
                writer.finish();
     }
     bool publish(uint64_t id, const WsgCueLinkPayload &command, uint64_t now = 0,
                  uint32_t lease = WSG_CUE_LINK_DEFAULT_LEASE_MS, uint32_t pid = 0) noexcept {
-        return lease && writeSender(id, command, now, lease, pid);
+        if (!lease) return false;
+        const uint32_t clamped = lease > WSG_CUE_LINK_MAX_LEASE_MS ? uint32_t(WSG_CUE_LINK_MAX_LEASE_MS) : lease;
+        return writeSender(id, command, now, clamped, pid);
     }
     bool release(uint64_t id, uint64_t now = 0, uint32_t pid = 0) noexcept {
         return writeSender(id, {}, now, 0, pid);
@@ -257,6 +296,7 @@ public:
     CueLinkState pollCommand(WsgCueLinkPayload &out, uint64_t now = 0,
                              uint64_t rx = 0, uint32_t pid = 0) noexcept {
         out = {};
+        if (uninitialized()) return CueLinkState::Idle;
         Block local{};
         if (!valid() || (rx && !snapshot(local, true))) return CueLinkState::Invalid;
         if (rx && local.receiver_instance_id &&
@@ -276,10 +316,37 @@ public:
         return valid() && snapshot(local, true) && local.receiver_instance_id &&
             wsg_cue_link_is_lease_alive(now ? now : nowMs(), local.receiver_heartbeat_ms, timeout);
     }
+    bool isReceiverAlive(uint64_t now = 0,
+                         uint32_t timeoutMs = WSG_CUE_LINK_DEFAULT_RECEIVER_TIMEOUT_MS) const noexcept {
+        if (!valid()) return false;
+        const uint64_t t = now ? now : nowMs();
+        Block local{};
+        if (snapshot(local, true)) {
+            return local.receiver_instance_id != 0 &&
+                   wsg_cue_link_is_lease_alive(t, local.receiver_heartbeat_ms, timeoutMs);
+        }
+        auto &b = *link_.block;
+        if ((load(b.receiver_seq) & 1u) != 0u) {
+            const uint32_t held = uint32_t(t) ? uint32_t(t) : UINT32_MAX;
+            const uint32_t stamp = load(b.receiver_reserved);
+            if (stamp != 0u && (held - stamp) < 50u) return true;
+        }
+        return false;
+    }
     bool isReceiverSuperseded(uint64_t id, uint32_t pid = 0) const noexcept {
         Block local{};
         return id && valid() && snapshot(local, true) && local.receiver_instance_id &&
             (local.receiver_instance_id != id || local.receiver_pid != (pid ? pid : currentPid()));
+    }
+    bool isSenderSuperseded(uint64_t id, uint64_t now = 0, uint32_t pid = 0) const noexcept {
+        if (!id || !valid()) return false;
+        Block local{};
+        if (!snapshot(local, false) || !wsg_cue_link_payload_is_valid(&local.payload)) return false;
+        if (!local.payload.active || !wsg_cue_link_is_lease_alive(now ? now : nowMs(),
+                local.sender_heartbeat_ms, local.lease_ms)) return false;
+        const uint32_t selfPid = pid ? pid : currentPid();
+        return local.sender_instance_id != 0 &&
+               (local.sender_instance_id != id || local.sender_pid != selfPid);
     }
 };
 } // namespace sfwp

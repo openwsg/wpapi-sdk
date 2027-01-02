@@ -201,7 +201,7 @@ struct Host {
                 case 12:compute.topology=0;break;
                 case 13:meter.seq_commit=0;break;
                 case 14:meter.magic=0;break;
-                case 15:meter.epoch=compute.epoch=2;break;
+                case 15:meter.epoch=3;compute.epoch=2;break;
             }
             CHECK(WP_ReadMetersReceive(this)==SF_OK && n.segmentsDesynced);
             CHECK(n.remoteTelemetry.acceptedFrames==1 && n.segmentLastSeq[1]==0xfffffffeu);

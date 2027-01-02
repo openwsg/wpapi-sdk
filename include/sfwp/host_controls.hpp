@@ -185,6 +185,7 @@ struct State {
     const DirectLayout *layout=nullptr;
     std::unique_ptr<unsigned char[]> recordStorage;
     void *record=nullptr;
+    void *validateRecord=nullptr;
 #else
     uint32_t routeOutputs=0,routeMaxRate=0;
     uint32_t component=0;
@@ -345,15 +346,19 @@ extern "C" int sfwpBindLayout(void *h,uint32_t component,uint32_t kind,uint32_t 
         if(initialRate<8000 || initialRate>record.route.max_rate)return SF_INVALID;
         const size_t bytes=size_t(record.route.coefficient_words)*4;
         if(bytes){
-            size_t room=bytes+record.alignment-1;
+            const size_t align=std::max<size_t>(record.alignment,1u);
+            const size_t stride=((bytes+align-1u)/align)*align;
+            size_t room=2u*stride+align-1u;
             v->recordStorage.reset(new(std::nothrow) unsigned char[room]);
             if(!v->recordStorage)return SF_INTERNAL;
             void *base=v->recordStorage.get();
-            v->record=std::align(record.alignment,bytes,base,room);
+            v->record=std::align(align,2u*stride,base,room);
             if(!v->record)return SF_INTERNAL;
+            v->validateRecord=static_cast<unsigned char*>(v->record)+stride;
         }else{
             v->recordStorage.reset();
             v->record=nullptr;
+            v->validateRecord=nullptr;
         }
         v->layout=&record;
         v->rate=initialRate;
@@ -583,6 +588,39 @@ extern "C" int sfwpCommitControls(void *h,const controls::Change* changes,unsign
         if(!sfwpValidEdit(c.index,count))return SF_STATE;
         for(unsigned j=0;j<k;j++)if(changes[j].index==c.index)return SF_INVALID;
     }
+#ifdef SFWP_DIRECT
+    if(!v->layout)return SF_STATE;
+    {
+        auto route=v->layout->route;
+        if(v->rate<8000 || v->rate>route.max_rate)return SF_INVALID;
+        const size_t bytes=size_t(route.coefficient_words)*4;
+        const WsgDelayConfig cfg{route.component,route.kind,v->rate,
+                                 route.main_inputs,route.side_inputs,route.outputs,
+                                 route.windows_entry};
+        WsgDelayPlan delayPlan{};
+        if(!sfwpPlanDelay(&cfg,&delayPlan))return SF_FORMAT;
+        if(bytes){
+            if(!v->record || !v->validateRecord)return SF_INTERNAL;
+            route.rate=v->rate;
+            const auto &t=v->transport;
+            const WsgTransportEvent event{v->transportRevision,uint32_t(t.playing),uint32_t(t.recording),
+                                          uint32_t(t.cycling),t.first,t.last,uint32_t(v->recordingKnown)};
+            route.transport=&event;
+#if defined(PROJECT_STAMP_HISTORY) || defined(SFWP_ROUTE_LAYOUTS)
+            route.generation=v->historyGeneration;
+#endif
+            std::array<double,N> candidate;
+            std::copy_n(v->bank[v->selected],N,candidate.begin());
+            for(unsigned k=0;k<count;++k){
+                const int i=changes[k].index;
+                candidate[i]=v->panelValue(unsigned(i),changes[k].value);
+            }
+            const int encRc=v->layout->encode(v->record,v->validateRecord,bytes,route,
+                                              candidate.data(),v->mute,v->bypass,&delayPlan);
+            if(encRc)return encRc;
+        }
+    }
+#endif
 #ifdef SFWP_PARAMETER_DELAY
     auto next=v->snapshot();
     for(unsigned k=0;k<count;k++)next.values[changes[k].index]=float(v->panelValue(changes[k].index,changes[k].value));
